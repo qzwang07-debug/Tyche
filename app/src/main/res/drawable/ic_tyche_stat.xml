@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Tyche Fortune Dial — 24dp monochrome small-size optical cut for status bar & QS tile -->
+    <group
+        android:translateX="0.22"
+        android:translateY="0.22"
+        android:scaleX="0.092"
+        android:scaleY="0.092">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M235 128 A107 107 0 1 1 128 21 A25 25 0 0 1 128 71 A57 57 0 1 0 185 128 A25 25 0 0 1 235 128 Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M221.89 62.84 Q229.12 67.9 221.89 72.96 C205.69 72.96 193.16 85.49 193.16 101.69 Q188.1 108.91 183.04 101.69 C183.04 85.49 170.51 72.96 154.31 72.96 Q147.09 67.9 154.31 62.84 C170.51 62.84 183.04 50.31 183.04 34.11 Q188.1 26.88 193.16 34.11 C193.16 50.31 205.69 62.84 221.89 62.84 Z" />
+    </group>
+</vector>

@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">Tyche</string>
+    <string name="quick_tile_label">福袋捕获</string>
+    <string name="accessibility_service_label">Tyche · 快捷捕获与取链</string>
+    <string name="accessibility_service_desc">仅在你主动点击捕获时，用于免弹窗读取当前福袋倒计时，并在新直播间中关闭弹窗、点击分享和分享链接。绝不会点击任何福袋参与、评论或关注按钮。</string>
+</resources>

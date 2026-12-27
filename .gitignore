@@ -1,0 +1,57 @@
+# Gradle & Kotlin
+.gradle/
+.kotlin/
+build/
+app/build/
+**/build/
+local.properties
+
+# Android & Build Outputs
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.hprof
+*.log
+captures/
+.cxx/
+.externalNativeBuild/
+.navigation/
+
+# Signing & Secrets
+*.jks
+*.keystore
+keystore.properties
+google-services.json
+.env
+.env.*
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+
+# Brand / Logo / Media / Temporary Assets (excluded from source repository)
+/brand/
+/scratch/
+/tmp/
+/*.png
+/*.jpg
+/*.jpeg
+/*.webp
+/*.mp4
+/*.mov
+/*.webm
+/*.zip
+/*.db
+/*.db-shm
+/*.db-wal
+/*.xml
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
