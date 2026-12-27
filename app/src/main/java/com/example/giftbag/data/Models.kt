@@ -182,6 +182,7 @@ data class AppSettings(
     val floatingTriggerEnabled: Boolean = false,
     val autoFetchLinkEnabled: Boolean = false,
     val expiredJumpToProfileEnabled: Boolean = false,
+    val hasSeenOnboardingGuide: Boolean = false,
     val customOcrRoi: NormalizedRect? = null,
     val floatingOrbConfig: FloatingOrbConfig = FloatingOrbConfig(),
 )

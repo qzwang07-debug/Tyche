@@ -75,6 +75,7 @@ import com.example.giftbag.ui.components.AppTheme
 import com.example.giftbag.ui.components.AppTopBar
 import com.example.giftbag.ui.components.HyperOsGlassBottomBar
 import com.example.giftbag.ui.screens.FloatingOrbSettingsScreen
+import com.example.giftbag.ui.screens.HelpGuideOverlay
 import com.example.giftbag.ui.screens.MonitorScreen
 import com.example.giftbag.ui.screens.OcrRegionSettingsScreen
 import com.example.giftbag.ui.screens.PermissionStatusSnapshot
@@ -135,6 +136,8 @@ private fun GiftReminderRoot(
 
     var destination by remember { mutableStateOf<AppDestination>(AppDestination.RootTabs) }
     var searchOverlayOpen by remember { mutableStateOf(false) }
+    var helpOverlayOpen by remember { mutableStateOf(!settings.hasSeenOnboardingGuide) }
+    var isFirstLaunchGuide by remember { mutableStateOf(!settings.hasSeenOnboardingGuide) }
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
     val coroutineScope = rememberCoroutineScope()
     var nowElapsed by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
@@ -170,8 +173,24 @@ private fun GiftReminderRoot(
         FloatingTriggerService.sync(context, settings.floatingTriggerEnabled)
     }
 
-    BackHandler(enabled = searchOverlayOpen || destination !is AppDestination.RootTabs || pagerState.currentPage != 0) {
+    val openHelpGuide: () -> Unit = {
+        isFirstLaunchGuide = false
+        helpOverlayOpen = true
+    }
+
+    val dismissHelpGuide: () -> Unit = {
+        helpOverlayOpen = false
+        isFirstLaunchGuide = false
+        if (!settings.hasSeenOnboardingGuide) {
+            repo.updateSettings { it.copy(hasSeenOnboardingGuide = true) }
+        }
+    }
+
+    BackHandler(
+        enabled = helpOverlayOpen || searchOverlayOpen || destination !is AppDestination.RootTabs || pagerState.currentPage != 0,
+    ) {
         when {
+            helpOverlayOpen -> dismissHelpGuide()
             searchOverlayOpen -> searchOverlayOpen = false
             destination is AppDestination.RootTabs -> {
                 coroutineScope.launch {
@@ -222,7 +241,7 @@ private fun GiftReminderRoot(
     }
 
     AppTheme(themeMode = settings.themeMode) {
-        val showBottomBar = destination is AppDestination.RootTabs && !searchOverlayOpen
+        val showBottomBar = destination is AppDestination.RootTabs && !searchOverlayOpen && !helpOverlayOpen
         val pageFraction = (pagerState.currentPage + pagerState.currentPageOffsetFraction).coerceIn(0f, 1f)
         Box(modifier = Modifier.fillMaxSize()) {
             AppScaffold(
@@ -236,6 +255,12 @@ private fun GiftReminderRoot(
                                         icon = AppIcons.Add,
                                         contentDescription = "添加直播间",
                                         onClick = { destination = AppDestination.EditRoom(null) },
+                                    )
+                                } else {
+                                    AppIconButton(
+                                        icon = AppIcons.Help,
+                                        contentDescription = "使用帮助",
+                                        onClick = openHelpGuide,
                                     )
                                 }
                             },
@@ -391,6 +416,7 @@ private fun GiftReminderRoot(
                                             onOpenAccessibilitySettings = { SystemSettingsNavigator.openAccessibilitySettings(context) },
                                             onOpenAutostart = { SystemSettingsNavigator.openAutostart(context) },
                                             onOpenBackgroundPopup = { SystemSettingsNavigator.openBackgroundPopup(context) },
+                                            onOpenHelpGuide = openHelpGuide,
                                         )
                                     }
                                 }
@@ -510,6 +536,31 @@ private fun GiftReminderRoot(
                         destination = AppDestination.EditRoom(room.id)
                     },
                     onClose = { searchOverlayOpen = false },
+                )
+            }
+
+            // Full-screen interactive Help & First-Launch Onboarding Guide
+            AnimatedVisibility(
+                visible = helpOverlayOpen,
+                enter = fadeIn(tween(180)) + slideInVertically(
+                    animationSpec = tween(220, easing = FastOutSlowInEasing),
+                    initialOffsetY = { it / 18 },
+                ),
+                exit = fadeOut(tween(140)) + slideOutVertically(
+                    animationSpec = tween(170, easing = FastOutLinearInEasing),
+                    targetOffsetY = { it / 18 },
+                ),
+            ) {
+                HelpGuideOverlay(
+                    isFirstLaunch = isFirstLaunchGuide,
+                    permissions = permissions,
+                    onOpenOverlaySettings = { SystemSettingsNavigator.openOverlayPermissionSettings(context) },
+                    onOpenAccessibilitySettings = { SystemSettingsNavigator.openAccessibilitySettings(context) },
+                    onOpenNotifications = { SystemSettingsNavigator.openNotificationSettings(context) },
+                    onOpenExactAlarm = { SystemSettingsNavigator.openExactAlarmSettings(context) },
+                    onOpenAutostart = { SystemSettingsNavigator.openAutostart(context) },
+                    onOpenBackgroundPopup = { SystemSettingsNavigator.openBackgroundPopup(context) },
+                    onDismiss = dismissHelpGuide,
                 )
             }
         }

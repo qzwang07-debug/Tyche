@@ -263,4 +263,26 @@ object AppIcons {
             }
         }.build()
     }
+
+    val Help: ImageVector by lazy {
+        ImageVector.Builder("Help", 24.dp, 24.dp, 24f, 24f).apply {
+            path(stroke = stroke, strokeLineWidth = 1.9f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(12f, 3.5f)
+                curveTo(16.69f, 3.5f, 20.5f, 7.31f, 20.5f, 12f)
+                curveTo(20.5f, 16.69f, 16.69f, 20.5f, 12f, 20.5f)
+                curveTo(7.31f, 20.5f, 3.5f, 16.69f, 3.5f, 12f)
+                curveTo(3.5f, 7.31f, 7.31f, 3.5f, 12f, 3.5f)
+                close()
+            }
+            path(stroke = stroke, strokeLineWidth = 1.9f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(9.5f, 9.6f)
+                curveTo(9.5f, 8.1f, 10.6f, 7.2f, 12.1f, 7.2f)
+                curveTo(13.6f, 7.2f, 14.6f, 8.1f, 14.6f, 9.4f)
+                curveTo(14.6f, 10.5f, 13.9f, 11.1f, 12.9f, 11.7f)
+                curveTo(12.3f, 12.1f, 12f, 12.5f, 12f, 13.2f)
+                moveTo(12f, 16.3f)
+                verticalLineTo(16.4f)
+            }
+        }.build()
+    }
 }

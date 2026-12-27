@@ -68,6 +68,7 @@ fun SettingsScreen(
     onOpenAccessibilitySettings: () -> Unit,
     onOpenAutostart: () -> Unit,
     onOpenBackgroundPopup: () -> Unit,
+    onOpenHelpGuide: () -> Unit,
 ) {
     val palette = LocalStatusPalette.current
     val themeTabs = listOf("跟随系统", "浅色", "深色")
@@ -267,6 +268,16 @@ fun SettingsScreen(
                 valueText = "去设置",
                 showChevron = true,
                 onClick = onOpenBackgroundPopup,
+            )
+        }
+
+        AppSmallTitle(text = "帮助")
+        AppGroupedCard(modifier = Modifier.fillMaxWidth()) {
+            AppListRow(
+                title = "使用帮助",
+                valueText = "图文教程",
+                showChevron = true,
+                onClick = onOpenHelpGuide,
             )
         }
 

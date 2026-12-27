@@ -15,6 +15,7 @@ object SettingsStore {
     private const val KEY_FLOATING_TRIGGER = "floating_trigger_enabled"
     private const val KEY_AUTO_FETCH_LINK = "auto_fetch_link_enabled"
     private const val KEY_EXPIRED_JUMP_TO_PROFILE = "expired_jump_to_profile_enabled"
+    private const val KEY_HAS_SEEN_ONBOARDING_GUIDE = "has_seen_onboarding_guide"
     private const val KEY_CUSTOM_ROI_ENABLED = "custom_roi_enabled"
     private const val KEY_CUSTOM_ROI_LEFT = "custom_roi_left"
     private const val KEY_CUSTOM_ROI_TOP = "custom_roi_top"
@@ -62,6 +63,7 @@ object SettingsStore {
             .putBoolean(KEY_FLOATING_TRIGGER, updated.floatingTriggerEnabled)
             .putBoolean(KEY_AUTO_FETCH_LINK, updated.autoFetchLinkEnabled)
             .putBoolean(KEY_EXPIRED_JUMP_TO_PROFILE, updated.expiredJumpToProfileEnabled)
+            .putBoolean(KEY_HAS_SEEN_ONBOARDING_GUIDE, updated.hasSeenOnboardingGuide)
             .putBoolean(KEY_FLOATING_GESTURES_ENABLED, updated.floatingOrbConfig.gesturesEnabled)
             .putString(KEY_FLOATING_SWIPE_DOWN, updated.floatingOrbConfig.swipeDownAction.name)
             .putString(KEY_FLOATING_SWIPE_UP, updated.floatingOrbConfig.swipeUpAction.name)
@@ -140,6 +142,7 @@ object SettingsStore {
             floatingTriggerEnabled = prefs.getBoolean(KEY_FLOATING_TRIGGER, false),
             autoFetchLinkEnabled = prefs.getBoolean(KEY_AUTO_FETCH_LINK, false),
             expiredJumpToProfileEnabled = prefs.getBoolean(KEY_EXPIRED_JUMP_TO_PROFILE, false),
+            hasSeenOnboardingGuide = prefs.getBoolean(KEY_HAS_SEEN_ONBOARDING_GUIDE, false),
             customOcrRoi = customRoi,
             floatingOrbConfig = floatingOrbConfig,
         )
