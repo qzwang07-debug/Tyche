@@ -20,6 +20,7 @@ captures/
 .navigation/
 
 # Signing & Secrets
+/keystore/
 *.jks
 *.keystore
 keystore.properties

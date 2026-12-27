@@ -8,6 +8,17 @@
 
 ---
 
+## 下载安装
+
+无需自行编译，直接前往 **[GitHub Releases](https://github.com/qzwang07-debug/Tyche/releases/latest)** 下载最新签名安装包（支持 **Android 11+**）：
+
+- **`Tyche-v*-arm64-v8a.apk`**（推荐）：体积更小，适用于绝大多数主流 64 位 Android 真机。
+- **`Tyche-v*-universal.apk`**：全架构通用包，适用于 32 位旧设备或 PC Android 模拟器。
+
+> 安装完成后，建议先在 App 内 **「设置 → 系统权限」** 开启所需权限；若首次开启无障碍被 Android 13+「受限制的设置」拦截，在系统应用详情页右上角选择「允许受限制的设置」即可。
+
+---
+
 ## 核心特性
 
 ### 1. 免弹窗极速采集与智能去重
@@ -83,6 +94,9 @@ gradle :app:testDebugUnitTest
 
 # 构建 Debug APK
 gradle :app:assembleDebug
+
+# 构建 Release APK（按架构拆包 + 通用包；配置本地 keystore.properties 后自动签名）
+gradle :app:assembleRelease -PenableAbiSplits=true
 
 # 安装到已连接的 Android 设备
 adb install -r app/build/outputs/apk/debug/app-debug.apk
