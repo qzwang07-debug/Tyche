@@ -534,8 +534,16 @@ object AccessibilityQuickCaptureRunner {
             for (waitStep in 0..4) {
                 Thread.sleep(120L)
                 if (cancelled.get()) return
-                if (accessibility.isShareSheetOpen()) break
+                if (accessibility.isShareSheetOpen()) {
+                    shareOpened = true
+                    break
+                }
             }
+        }
+        if (shareOpened) {
+            // Allow share sheet slide-up animation to settle before clicking 「分享链接」
+            Thread.sleep(SHARE_SHEET_SETTLE_MS)
+            if (cancelled.get()) return
         }
 
         var copied = false
@@ -583,10 +591,35 @@ object AccessibilityQuickCaptureRunner {
 
         if (copied) {
             updateFetchStatus("等待抖音生成短链并写入剪贴板…")
-            Thread.sleep(SHARE_CLIPBOARD_SETTLE_MS)
-            if (accessibility.tapSecondaryCopyIfPresent()) {
-                Thread.sleep(650L)
+            var secondaryChecked = false
+            var retriedTap = false
+            val waitStart = SystemClock.elapsedRealtime()
+            while (!cancelled.get()) {
+                val waited = SystemClock.elapsedRealtime() - waitStart
+                if (accessibility.isShareCopyConfirmed()) {
+                    // Douyin confirmed 「链接已复制成功」 — wait briefly for ClipboardService commit
+                    Thread.sleep(POST_COPY_CONFIRM_SETTLE_MS)
+                    break
+                }
+                if (!secondaryChecked && waited >= 550L) {
+                    secondaryChecked = true
+                    if (accessibility.tapSecondaryCopyIfPresent()) {
+                        shareTapWallMs = System.currentTimeMillis()
+                    }
+                }
+                if (!retriedTap && waited >= 1050L && accessibility.isShareSheetOpen()) {
+                    retriedTap = true
+                    val retryTime = System.currentTimeMillis()
+                    if (accessibility.tapShareLinkByNode()) {
+                        shareTapWallMs = retryTime
+                    }
+                }
+                if (waited >= SHARE_COPY_WAIT_MAX_MS) {
+                    break
+                }
+                Thread.sleep(SHARE_COPY_POLL_MS)
             }
+            if (cancelled.get()) return
             MonitorSessionBus.update(
                 MonitorSessionState.WaitingManualLink(
                     roomName = labelName,
@@ -636,6 +669,9 @@ object AccessibilityQuickCaptureRunner {
 
     private const val SHOT_INTERVAL_MS = 1050L
     private const val CUSTOM_ROI_FALLBACK_MS = 5000L
-    private const val SHARE_CLIPBOARD_SETTLE_MS = 450L
+    private const val SHARE_SHEET_SETTLE_MS = 180L
+    private const val SHARE_COPY_POLL_MS = 120L
+    private const val SHARE_COPY_WAIT_MAX_MS = 2200L
+    private const val POST_COPY_CONFIRM_SETTLE_MS = 200L
     private const val TIMEOUT_MS = 35_000L
 }

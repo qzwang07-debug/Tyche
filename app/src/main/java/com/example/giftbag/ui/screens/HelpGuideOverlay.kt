@@ -707,7 +707,7 @@ private fun GuideQueueStep() {
             GuideBulletRow(
                 bullet = GuideBullet(
                     lead = "下播自动标黄 & 主页直达：",
-                    detail = "进房检测到直播已结束会自动标黄；在设置开启「失效直达主播主页」后，点黄球可直接打开主播主页看新开播。",
+                    detail = "进房检测到直播已结束会自动标黄；在设置开启「失效直达主播主页」与「每日定时失效」后，次日点黄球可直接打开主播主页看新开播。",
                 ),
                 accent = palette.amber,
             )

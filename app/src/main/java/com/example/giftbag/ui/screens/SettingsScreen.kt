@@ -1,6 +1,16 @@
 package com.example.giftbag.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -9,31 +19,51 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.giftbag.data.AppSettings
 import com.example.giftbag.data.AppThemeMode
+import com.example.giftbag.data.DailyAutoExpireDefaults
 import com.example.giftbag.data.FloatingOrbAutoHideOption
 import com.example.giftbag.data.LeadTimePolicy
 import com.example.giftbag.ui.components.AppCard
+import com.example.giftbag.ui.components.AppDialog
 import com.example.giftbag.ui.components.AppDropdownRow
 import com.example.giftbag.ui.components.AppGroupedCard
 import com.example.giftbag.ui.components.AppInsetDivider
 import com.example.giftbag.ui.components.AppListRow
+import com.example.giftbag.ui.components.AppPrimaryButton
+import com.example.giftbag.ui.components.AppSecondaryButton
 import com.example.giftbag.ui.components.AppSlider
 import com.example.giftbag.ui.components.AppSmallTitle
 import com.example.giftbag.ui.components.AppSwitch
 import com.example.giftbag.ui.components.AppTabRow
 import com.example.giftbag.ui.components.LocalStatusPalette
+import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 data class PermissionStatusSnapshot(
@@ -58,6 +88,8 @@ fun SettingsScreen(
     onFloatingAutoHideChange: (FloatingOrbAutoHideOption) -> Unit,
     onAutoFetchLinkChange: (Boolean) -> Unit,
     onExpiredJumpToProfileChange: (Boolean) -> Unit,
+    onDailyAutoExpireEnabledChange: (Boolean) -> Unit,
+    onDailyAutoExpireMinutesChange: (Int) -> Unit,
     onOpenOcrRegionSettings: () -> Unit,
     onOpenFloatingOrbSettings: () -> Unit,
     onThemeModeChange: (AppThemeMode) -> Unit,
@@ -71,6 +103,7 @@ fun SettingsScreen(
     onOpenHelpGuide: () -> Unit,
 ) {
     val palette = LocalStatusPalette.current
+    var showExpireTimeDialog by remember { mutableStateOf(false) }
     val themeTabs = listOf("跟随系统", "浅色", "深色")
     val selectedThemeIndex = when (settings.themeMode) {
         AppThemeMode.SYSTEM -> 0
@@ -186,6 +219,32 @@ fun SettingsScreen(
             )
             AppInsetDivider()
             AppListRow(
+                title = "每日定时失效",
+                trailing = {
+                    AppSwitch(
+                        checked = settings.dailyAutoExpireEnabled,
+                        onCheckedChange = onDailyAutoExpireEnabledChange,
+                    )
+                },
+            )
+            AnimatedVisibility(
+                visible = settings.dailyAutoExpireEnabled,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically(),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    AppInsetDivider()
+                    AppListRow(
+                        title = "失效时间",
+                        valueText = DailyAutoExpireDefaults.format(settings.dailyAutoExpireMinutesOfDay),
+                        valueColor = MiuixTheme.colorScheme.primary,
+                        showChevron = true,
+                        onClick = { showExpireTimeDialog = true },
+                    )
+                }
+            }
+            AppInsetDivider()
+            AppListRow(
                 title = "OCR 识别区域",
                 valueText = if (settings.customOcrRoi != null) "自定义" else "默认",
                 valueColor = if (settings.customOcrRoi != null) palette.green else MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -282,5 +341,252 @@ fun SettingsScreen(
         }
 
         Spacer(Modifier.height(104.dp))
+    }
+
+    if (showExpireTimeDialog) {
+        DailyExpireTimePickerDialog(
+            initialMinutesOfDay = settings.dailyAutoExpireMinutesOfDay,
+            onDismiss = { showExpireTimeDialog = false },
+            onConfirm = { minutesOfDay ->
+                onDailyAutoExpireMinutesChange(minutesOfDay)
+                showExpireTimeDialog = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun DailyExpireTimePickerDialog(
+    initialMinutesOfDay: Int,
+    onDismiss: () -> Unit,
+    onConfirm: (Int) -> Unit,
+) {
+    val palette = LocalStatusPalette.current
+    val safeInitial = DailyAutoExpireDefaults.normalizeMinutes(initialMinutesOfDay)
+    val initialHour = safeInitial / 60
+    val initialMinute = safeInitial % 60
+    val itemHeight = 40.dp
+    val itemHeightPx = with(LocalDensity.current) { itemHeight.toPx() }
+    val coroutineScope = rememberCoroutineScope()
+
+    val hourState = rememberLazyListState(initialFirstVisibleItemIndex = initialHour)
+    val minuteState = rememberLazyListState(initialFirstVisibleItemIndex = initialMinute)
+
+    val selectedHour by remember {
+        derivedStateOf {
+            val offsetIndex = if (hourState.firstVisibleItemScrollOffset >= itemHeightPx / 2f) 1 else 0
+            (hourState.firstVisibleItemIndex + offsetIndex).coerceIn(0, 23)
+        }
+    }
+    val selectedMinute by remember {
+        derivedStateOf {
+            val offsetIndex = if (minuteState.firstVisibleItemScrollOffset >= itemHeightPx / 2f) 1 else 0
+            (minuteState.firstVisibleItemIndex + offsetIndex).coerceIn(0, 59)
+        }
+    }
+
+    val presets = listOf(0 * 60, 2 * 60, 3 * 60, 4 * 60, 6 * 60)
+    val currentMinutes = selectedHour * 60 + selectedMinute
+
+    AppDialog(
+        show = true,
+        title = "每日定时失效时间",
+        onDismissRequest = onDismiss,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            // Quick preset pills
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                presets.forEach { preset ->
+                    val isSelected = preset == currentMinutes
+                    val bg = if (isSelected) {
+                        MiuixTheme.colorScheme.primary.copy(alpha = if (palette.isDark) 0.24f else 0.13f)
+                    } else {
+                        MiuixTheme.colorScheme.surfaceContainerHigh
+                    }
+                    val border = if (isSelected) {
+                        MiuixTheme.colorScheme.primary.copy(alpha = 0.55f)
+                    } else {
+                        Color.Transparent
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(bg)
+                            .border(1.dp, border, RoundedCornerShape(10.dp))
+                            .clickable {
+                                coroutineScope.launch {
+                                    hourState.animateScrollToItem(preset / 60)
+                                }
+                                coroutineScope.launch {
+                                    minuteState.animateScrollToItem(preset % 60)
+                                }
+                            }
+                            .padding(vertical = 7.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = DailyAutoExpireDefaults.format(preset),
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isSelected) {
+                                MiuixTheme.colorScheme.primary
+                            } else {
+                                MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            },
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+
+            // Dual snapping wheel picker (Hour : Minute)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(itemHeight * 5),
+                contentAlignment = Alignment.Center,
+            ) {
+                // Center highlight pill
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(itemHeight)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            MiuixTheme.colorScheme.primary.copy(alpha = if (palette.isDark) 0.16f else 0.09f),
+                        )
+                        .border(
+                            width = 0.75.dp,
+                            color = MiuixTheme.colorScheme.primary.copy(alpha = if (palette.isDark) 0.34f else 0.20f),
+                            shape = RoundedCornerShape(12.dp),
+                        ),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    WheelNumberColumn(
+                        count = 24,
+                        listState = hourState,
+                        selectedValue = selectedHour,
+                        itemHeight = itemHeight,
+                        suffix = "时",
+                        onTapValue = { value ->
+                            coroutineScope.launch { hourState.animateScrollToItem(value) }
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = ":",
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        color = MiuixTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                    WheelNumberColumn(
+                        count = 60,
+                        listState = minuteState,
+                        selectedValue = selectedMinute,
+                        itemHeight = itemHeight,
+                        suffix = "分",
+                        onTapValue = { value ->
+                            coroutineScope.launch { minuteState.animateScrollToItem(value) }
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                AppSecondaryButton(
+                    text = "取消",
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                )
+                AppPrimaryButton(
+                    text = "确定",
+                    onClick = { onConfirm(selectedHour * 60 + selectedMinute) },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WheelNumberColumn(
+    count: Int,
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    selectedValue: Int,
+    itemHeight: androidx.compose.ui.unit.Dp,
+    suffix: String,
+    onTapValue: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val snapBehavior = rememberSnapFlingBehavior(lazyListState = listState)
+    LazyColumn(
+        state = listState,
+        flingBehavior = snapBehavior,
+        contentPadding = PaddingValues(vertical = itemHeight * 2),
+        modifier = modifier.height(itemHeight * 5),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        items(count) { value ->
+            val distance = abs(value - selectedValue)
+            val isSelected = distance == 0
+            val itemAlpha = when (distance) {
+                0 -> 1f
+                1 -> 0.56f
+                else -> 0.26f
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(itemHeight)
+                    .clickable { onTapValue(value) }
+                    .alpha(itemAlpha),
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Text(
+                        text = "%02d".format(value),
+                        fontSize = if (isSelected) 21.sp else 16.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (isSelected) {
+                            MiuixTheme.colorScheme.primary
+                        } else {
+                            MiuixTheme.colorScheme.onSurface
+                        },
+                    )
+                    if (isSelected) {
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                            text = suffix,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MiuixTheme.colorScheme.primary.copy(alpha = 0.85f),
+                        )
+                    }
+                }
+            }
+        }
     }
 }

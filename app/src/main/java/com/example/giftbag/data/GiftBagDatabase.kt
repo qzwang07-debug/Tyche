@@ -304,6 +304,40 @@ class GiftBagDatabase(context: Context) :
         return if (!target.linkExpired) getRoomWithEvent(target.id)?.room else null
     }
 
+    fun markRoomsLinkExpiredByIds(roomIds: List<Long>): Int {
+        if (roomIds.isEmpty()) return 0
+        val db = writableDatabase
+        var updatedCount = 0
+        db.beginTransaction()
+        try {
+            val roomValues = ContentValues().apply {
+                put(COL_LINK_EXPIRED, 1)
+            }
+            val expireEventValues = ContentValues().apply {
+                put(COL_STATUS, EventStatus.EXPIRED.name)
+            }
+            for (roomId in roomIds) {
+                val idArg = arrayOf(roomId.toString())
+                updatedCount += db.update(
+                    TABLE_ROOMS,
+                    roomValues,
+                    "$COL_ID = ? AND $COL_LINK_EXPIRED = 0",
+                    idArg,
+                )
+                db.update(
+                    TABLE_EVENTS,
+                    expireEventValues,
+                    "$COL_ROOM_ID = ? AND ($COL_STATUS = ? OR $COL_STATUS = ?)",
+                    arrayOf(roomId.toString(), EventStatus.SCHEDULED.name, EventStatus.RELAY_PENDING.name),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return updatedCount
+    }
+
     fun deduplicateRoomsByName() {
         val all = getAllRoomsWithLatestEvent()
         if (all.size <= 1) return

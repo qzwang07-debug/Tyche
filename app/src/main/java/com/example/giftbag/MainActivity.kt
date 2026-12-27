@@ -144,11 +144,17 @@ private fun GiftReminderRoot(
     var nowWall by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var permissions by remember { mutableStateOf(queryPermissions(context)) }
 
-    // Lightweight 1-second UI clock tick (does NOT hit SQLite!)
+    // Lightweight 1-second UI clock tick (checks daily auto-expire at most once per minute)
     LaunchedEffect(Unit) {
+        var lastExpireCheckMinute = -1L
         while (true) {
             nowElapsed = SystemClock.elapsedRealtime()
             nowWall = System.currentTimeMillis()
+            val minuteBucket = nowWall / 60_000L
+            if (minuteBucket != lastExpireCheckMinute) {
+                lastExpireCheckMinute = minuteBucket
+                repo.applyDailyAutoExpireIfNeeded(nowWall = nowWall, nowElapsed = nowElapsed)
+            }
             delay(1000L)
         }
     }
@@ -160,6 +166,7 @@ private fun GiftReminderRoot(
             if (event == Lifecycle.Event.ON_RESUME) {
                 permissions = queryPermissions(context)
                 repo.refresh()
+                repo.applyDailyAutoExpireIfNeeded()
                 FloatingTriggerService.sync(context, repo.getSettings().floatingTriggerEnabled)
                 nowElapsed = SystemClock.elapsedRealtime()
                 nowWall = System.currentTimeMillis()
@@ -207,9 +214,14 @@ private fun GiftReminderRoot(
     }
 
     val openDouyinRoom: (Room) -> Unit = { room ->
+        val latestRoom = if (repo.applyDailyAutoExpireIfNeeded() > 0) {
+            repo.getRoom(room.id)?.room ?: room
+        } else {
+            room
+        }
         DouyinLauncher.openRoom(
             context = context,
-            room = room,
+            room = latestRoom,
             expiredJumpToProfile = settings.expiredJumpToProfileEnabled,
         ) { result ->
             when (result) {
@@ -402,6 +414,30 @@ private fun GiftReminderRoot(
                                                         context,
                                                         repo.getRoomsSnapshot().map { it.room },
                                                     )
+                                                }
+                                            },
+                                            onDailyAutoExpireEnabledChange = { enabled ->
+                                                repo.updateSettings { it.copy(dailyAutoExpireEnabled = enabled) }
+                                                if (enabled) {
+                                                    val count = repo.applyDailyAutoExpireIfNeeded()
+                                                    if (count > 0) {
+                                                        Toast.makeText(
+                                                            context,
+                                                            "已将 $count 个旧直播间标记为已失效",
+                                                            Toast.LENGTH_SHORT,
+                                                        ).show()
+                                                    }
+                                                }
+                                            },
+                                            onDailyAutoExpireMinutesChange = { minutes ->
+                                                repo.updateSettings { it.copy(dailyAutoExpireMinutesOfDay = minutes) }
+                                                val count = repo.applyDailyAutoExpireIfNeeded()
+                                                if (count > 0) {
+                                                    Toast.makeText(
+                                                        context,
+                                                        "已标记 $count 个旧直播间为已失效",
+                                                        Toast.LENGTH_SHORT,
+                                                    ).show()
                                                 }
                                             },
                                             onOpenOcrRegionSettings = { destination = AppDestination.OcrRegion },

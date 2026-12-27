@@ -173,6 +173,19 @@ data class FloatingOrbConfig(
     val autoHideOption: FloatingOrbAutoHideOption = FloatingOrbAutoHideOption.SEC_5,
 )
 
+object DailyAutoExpireDefaults {
+    const val DEFAULT_MINUTES_OF_DAY = 2 * 60 // 02:00
+    const val MAX_MINUTES_OF_DAY = 24 * 60 - 1
+
+    fun normalizeMinutes(minutesOfDay: Int): Int =
+        minutesOfDay.coerceIn(0, MAX_MINUTES_OF_DAY)
+
+    fun format(minutesOfDay: Int): String {
+        val safe = normalizeMinutes(minutesOfDay)
+        return "%02d:%02d".format(safe / 60, safe % 60)
+    }
+}
+
 data class AppSettings(
     val defaultLeadSeconds: Int = LeadTimePolicy.DEFAULT_SECONDS,
     val notificationEnabled: Boolean = true,
@@ -182,6 +195,8 @@ data class AppSettings(
     val floatingTriggerEnabled: Boolean = false,
     val autoFetchLinkEnabled: Boolean = false,
     val expiredJumpToProfileEnabled: Boolean = false,
+    val dailyAutoExpireEnabled: Boolean = false,
+    val dailyAutoExpireMinutesOfDay: Int = DailyAutoExpireDefaults.DEFAULT_MINUTES_OF_DAY,
     val hasSeenOnboardingGuide: Boolean = false,
     val customOcrRoi: NormalizedRect? = null,
     val floatingOrbConfig: FloatingOrbConfig = FloatingOrbConfig(),

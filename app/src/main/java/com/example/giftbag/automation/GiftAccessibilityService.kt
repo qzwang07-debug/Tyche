@@ -160,6 +160,22 @@ class GiftAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * Detects Douyin's post-share confirmation toast/sheet ("链接已复制成功，去粘贴分享" / "链接复制成功")
+     * so we keep Douyin in foreground until its async UrlShorter write finishes, avoiding premature
+     * focus takeover by ClipboardBridgeActivity.
+     */
+    fun isShareCopyConfirmed(): Boolean {
+        val keywords = listOf("链接已复制成功", "链接复制成功", "去粘贴分享", "已复制链接", "复制成功")
+        return douyinRoots().any { root ->
+            findFirstNode(root) { node ->
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                keywords.any { kw -> text.contains(kw) || desc.contains(kw) }
+            } != null
+        }
+    }
+
+    /**
      * Reads the live streamer/room title directly from Douyin's Accessibility tree in 0ms
      * (top-left header band), avoiding an extra header-strip OCR call whenever available.
      */
@@ -172,6 +188,10 @@ class GiftAccessibilityService : AccessibilityService() {
         val ignoreWords = listOf(
             "关注", "已关注", "粉丝团", "在线", "人气", "小时榜", "点赞",
             "本场点赞", "推荐", "直播", "购物", "关闭", "分享", "超级福袋",
+            "抖音旗舰", "服务保障", "带货总榜", "官方自营",
+        )
+        val ignoreSubstrings = listOf(
+            "好评率", "人搜过", "无理由退货", "加购过", "人已买", "万人", "推荐榜", "配件榜",
         )
         var best: String? = null
         var bestScore = -1
@@ -188,7 +208,8 @@ class GiftAccessibilityService : AccessibilityService() {
                     if (!rect.isEmpty && rect.centerY() in minY..maxY && rect.left < maxX) {
                         val cleaned = raw.replace("\n", " ").trim()
                         val isPureNumberOrStat = cleaned.matches(Regex("^[0-9.,万wW+%:：\\s人]+$"))
-                        val isIgnored = ignoreWords.any { cleaned == it || cleaned.startsWith("本场") || cleaned.endsWith("赞") }
+                        val isIgnored = ignoreWords.any { cleaned == it || cleaned.startsWith("本场") || cleaned.endsWith("赞") } ||
+                            ignoreSubstrings.any { cleaned.contains(it) }
                         if (!isPureNumberOrStat && !isIgnored) {
                             val score = (if (rect.centerY() < (screenH * 0.095f).toInt()) 40 else 15) +
                                 (if (cleaned.length in 3..18) 20 else 5)
@@ -294,6 +315,7 @@ class GiftAccessibilityService : AccessibilityService() {
     }
 
     fun tapSecondaryCopyIfPresent(): Boolean {
+        if (isShareCopyConfirmed()) return false
         val copyLabels = listOf("复制链接", "复制口令")
         for (targetLabel in copyLabels) {
             for (root in douyinRoots()) {

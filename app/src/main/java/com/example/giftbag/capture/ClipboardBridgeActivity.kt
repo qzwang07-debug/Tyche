@@ -9,6 +9,8 @@ import android.os.Looper
 import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import com.example.giftbag.data.ClipboardGuard
+import com.example.giftbag.data.ClipboardGuardDecision
 import com.example.giftbag.data.EventSource
 import com.example.giftbag.data.EventStatus
 import com.example.giftbag.data.GiftBagRepository
@@ -29,10 +31,12 @@ class ClipboardBridgeActivity : ComponentActivity() {
     private var fromAutoFetch = false
     private var minClipTimestamp = 0L
     private var attempts = 0
+    private var lastRejectDecision: ClipboardGuardDecision = ClipboardGuardDecision.WAIT_FOR_VALID_URL
+    private var lastConflictRoomName: String? = null
 
     private val clipChangedListener = ClipboardManager.OnPrimaryClipChangedListener {
         if (!finished && started) {
-            mainHandler.post { tryReadClipboard(allowStaleFallback = false) }
+            mainHandler.post { tryReadClipboard() }
         }
     }
 
@@ -40,8 +44,7 @@ class ClipboardBridgeActivity : ComponentActivity() {
         override fun run() {
             if (finished) return
             attempts += 1
-            val allowStale = attempts >= STALE_ACCEPT_ATTEMPT
-            val done = tryReadClipboard(allowStaleFallback = allowStale)
+            val done = tryReadClipboard()
             if (done) return
             if (attempts >= MAX_POLL_ATTEMPTS) {
                 failAndFinish()
@@ -68,7 +71,7 @@ class ClipboardBridgeActivity : ComponentActivity() {
         }
     }
 
-    private fun tryReadClipboard(allowStaleFallback: Boolean): Boolean {
+    private fun tryReadClipboard(): Boolean {
         if (finished) return true
         val pending = MonitorSessionBus.getPendingQuickCapture()
         if (pending == null) {
@@ -86,19 +89,34 @@ class ClipboardBridgeActivity : ComponentActivity() {
 
         val extractedUrl = ShareLinkParser.extractUrl(rawText)
         val suggestedName = ShareLinkParser.extractSuggestedName(rawText)
-        if (extractedUrl == null || !ShareLinkParser.isValidUrl(extractedUrl)) {
+        val clipTimestamp = runCatching { clip?.description?.timestamp ?: 0L }.getOrDefault(0L)
+        val existingRoomForUrl = if (fromAutoFetch && extractedUrl != null) {
+            GiftBagRepository.getInstance(this)
+                .getRoomsSnapshot()
+                .firstOrNull { it.room.url == extractedUrl }
+                ?.room
+        } else {
+            null
+        }
+
+        val guard = ClipboardGuard.evaluate(
+            fromAutoFetch = fromAutoFetch,
+            minClipTimestamp = minClipTimestamp,
+            clipTimestamp = clipTimestamp,
+            extractedUrl = extractedUrl,
+            suggestedName = suggestedName,
+            detectedRoomName = pending.roomName,
+            existingRoomForUrl = existingRoomForUrl,
+        )
+        if (guard.decision != ClipboardGuardDecision.ACCEPT) {
+            lastRejectDecision = guard.decision
+            if (!guard.conflictingRoomName.isNullOrBlank()) {
+                lastConflictRoomName = guard.conflictingRoomName
+            }
             return false
         }
 
-        // If auto-fetched, prefer a clip freshly written after tapping 「分享链接」
-        if (fromAutoFetch && minClipTimestamp > 0L && !allowStaleFallback) {
-            val clipTimestamp = runCatching { clip?.description?.timestamp ?: 0L }.getOrDefault(0L)
-            if (clipTimestamp > 0L && clipTimestamp < minClipTimestamp - 1500L) {
-                return false
-            }
-        }
-
-        saveAndQueue(pending, extractedUrl, suggestedName)
+        saveAndQueue(pending, extractedUrl!!, suggestedName)
         cleanupAndFinish()
         return true
     }
@@ -155,7 +173,17 @@ class ClipboardBridgeActivity : ComponentActivity() {
     private fun failAndFinish() {
         val pending = MonitorSessionBus.getPendingQuickCapture()
         val msg = if (fromAutoFetch) {
-            "未读到剪贴板链接，请手动点分享→分享链接后点悬浮条入队"
+            when (lastRejectDecision) {
+                ClipboardGuardDecision.REJECT_STALE_TIMESTAMP -> {
+                    val oldRoom = lastConflictRoomName?.let { "（仍是「$it」）" }.orEmpty()
+                    "未获取到新链接$oldRoom，请手动点分享→分享链接后点悬浮条入队"
+                }
+                ClipboardGuardDecision.REJECT_ROOM_MISMATCH -> {
+                    val conflict = lastConflictRoomName?.let { "「$it」" } ?: "其他直播间"
+                    "剪贴板链接属于$conflict，已拦截防错绑，请手动复制当前直播间链接"
+                }
+                else -> "未读到剪贴板链接，请手动点分享→分享链接后点悬浮条入队"
+            }
         } else {
             "剪贴板暂无抖音链接，请先点分享→分享链接"
         }
@@ -199,10 +227,9 @@ class ClipboardBridgeActivity : ComponentActivity() {
         const val EXTRA_FROM_AUTO_FETCH = "from_auto_fetch"
         const val EXTRA_MIN_CLIP_TIMESTAMP = "min_clip_timestamp"
 
-        private const val INITIAL_SETTLE_MS = 150L
-        private const val POLL_INTERVAL_MS = 220L
-        private const val MAX_POLL_ATTEMPTS = 10
-        private const val STALE_ACCEPT_ATTEMPT = 5
+        private const val INITIAL_SETTLE_MS = 160L
+        private const val POLL_INTERVAL_MS = 200L
+        private const val MAX_POLL_ATTEMPTS = 15
 
         fun startIntent(
             context: Context,

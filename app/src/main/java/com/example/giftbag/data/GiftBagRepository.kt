@@ -23,6 +23,7 @@ class GiftBagRepository private constructor(context: Context) {
     init {
         database.deduplicateRoomsByName()
         refresh()
+        applyDailyAutoExpireIfNeeded()
     }
 
     fun refresh(): List<RoomWithEvent> = synchronized(lock) {
@@ -86,6 +87,26 @@ class GiftBagRepository private constructor(context: Context) {
         val expiredRoom = database.invalidateRoomLinkByUrl(url)
         if (expiredRoom != null) refresh()
         expiredRoom
+    }
+
+    fun applyDailyAutoExpireIfNeeded(
+        nowWall: Long = System.currentTimeMillis(),
+        nowElapsed: Long = SystemClock.elapsedRealtime(),
+    ): Int = synchronized(lock) {
+        val settings = getSettings()
+        if (!settings.dailyAutoExpireEnabled) return 0
+        val currentRooms = _roomsFlow.value.ifEmpty { database.getAllRoomsWithLatestEvent() }
+        val idsToExpire = DailyExpirePolicy.findRoomIdsToExpire(
+            rooms = currentRooms,
+            enabled = true,
+            minutesOfDay = settings.dailyAutoExpireMinutesOfDay,
+            nowWall = nowWall,
+            nowElapsed = nowElapsed,
+        )
+        if (idsToExpire.isEmpty()) return 0
+        val changed = database.markRoomsLinkExpiredByIds(idsToExpire)
+        if (changed > 0) refresh()
+        changed
     }
 
     fun consumeImminentEventByUrl(

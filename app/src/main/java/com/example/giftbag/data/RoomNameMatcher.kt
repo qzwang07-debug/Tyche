@@ -3,6 +3,12 @@ package com.example.giftbag.data
 object RoomNameMatcher {
     private val trailingSymbols = charArrayOf('.', '…', '·', ' ', '　', '-', '—', '_', '|')
     private val whitespaceRegex = Regex("""\s+""")
+    private val genericNames = setOf(
+        "官方旗舰店", "品牌旗舰店", "旗舰店", "专卖店", "官方店", "官方自营",
+        "抖音旗舰", "服务保障", "带货总榜", "官方", "直播间",
+    )
+
+    fun isGenericStoreSuffixOnly(normalized: String): Boolean = normalized in genericNames
 
     fun normalizeName(raw: String): String {
         var s = raw.trim().trimEnd(*trailingSymbols)
@@ -21,6 +27,7 @@ object RoomNameMatcher {
         val nb = normalizeName(b)
         if (na.isBlank() || nb.isBlank()) return false
         if (na.contains("未命名") || nb.contains("未命名")) return false
+        if (isGenericStoreSuffixOnly(na) || isGenericStoreSuffixOnly(nb)) return false
         if (na == nb) return true
         if (na.length >= 4 && nb.length >= 4 && (na.startsWith(nb) || nb.startsWith(na))) {
             return true
@@ -34,7 +41,11 @@ object RoomNameMatcher {
     ): Room? {
         if (detectedHeaderName.isNullOrBlank() || rooms.isEmpty()) return null
         val detectedNorm = normalizeName(detectedHeaderName)
-        if (detectedNorm.length < 3 || detectedNorm.contains("当前") || detectedNorm.contains("未命名")) {
+        if (detectedNorm.length < 3 ||
+            detectedNorm.contains("当前") ||
+            detectedNorm.contains("未命名") ||
+            isGenericStoreSuffixOnly(detectedNorm)
+        ) {
             return null
         }
 

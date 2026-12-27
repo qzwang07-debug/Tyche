@@ -811,11 +811,35 @@ class ScreenCaptureService : Service() {
 
             if (copied) {
                 updateFetchStatus("等待抖音生成短链并写入剪贴板…")
-                // Keep Douyin foreground longer so its UrlShorter API finishes writing to clipboard
-                Thread.sleep(SHARE_CLIPBOARD_SETTLE_MS)
-                if (accessibility.tapSecondaryCopyIfPresent()) {
-                    Thread.sleep(650L)
+                // Keep Douyin foreground until 「链接已复制成功」 appears (or max settle window)
+                var secondaryChecked = false
+                var retriedTap = false
+                val waitStart = SystemClock.elapsedRealtime()
+                while (!stopping.get()) {
+                    val waited = SystemClock.elapsedRealtime() - waitStart
+                    if (accessibility.isShareCopyConfirmed()) {
+                        Thread.sleep(200L)
+                        break
+                    }
+                    if (!secondaryChecked && waited >= 550L) {
+                        secondaryChecked = true
+                        if (accessibility.tapSecondaryCopyIfPresent()) {
+                            shareTapWallMs = System.currentTimeMillis()
+                        }
+                    }
+                    if (!retriedTap && waited >= 1050L && accessibility.isShareSheetOpen()) {
+                        retriedTap = true
+                        val retryTime = System.currentTimeMillis()
+                        if (accessibility.tapShareLinkByNode()) {
+                            shareTapWallMs = retryTime
+                        }
+                    }
+                    if (waited >= 2200L) {
+                        break
+                    }
+                    Thread.sleep(120L)
                 }
+                if (stopping.get()) return
                 MonitorSessionBus.update(
                     MonitorSessionState.WaitingManualLink(
                         roomName = labelName,
@@ -1104,7 +1128,6 @@ class ScreenCaptureService : Service() {
         private const val SETTLE_DELAY_MS = 1200L
         private const val LOW_CONF_SETTLE_MS = 6000L
         private const val CUSTOM_ROI_FALLBACK_MS = 5000L
-        private const val SHARE_CLIPBOARD_SETTLE_MS = 1100L
         private const val TIMEOUT_MS = 45_000L
 
         fun startIntent(

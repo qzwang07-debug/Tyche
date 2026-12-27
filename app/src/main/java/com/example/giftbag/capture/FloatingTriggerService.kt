@@ -217,6 +217,7 @@ class FloatingTriggerService : Service() {
         }
         windowManager = getSystemService(WindowManager::class.java)
         val repo = GiftBagRepository.getInstance(this)
+        repo.applyDailyAutoExpireIfNeeded()
         currentSettings = repo.getSettings()
         currentRooms = repo.getRoomsSnapshot()
         orbSizePx = dp(ORB_SIZE_DP)
@@ -958,9 +959,15 @@ class FloatingTriggerService : Service() {
     }
 
     private fun launchDouyinRoom(room: Room) {
+        val repo = GiftBagRepository.getInstance(this)
+        val latestRoom = if (repo.applyDailyAutoExpireIfNeeded() > 0) {
+            repo.getRoom(room.id)?.room ?: room
+        } else {
+            room
+        }
         DouyinLauncher.openRoom(
             context = this,
-            room = room,
+            room = latestRoom,
             expiredJumpToProfile = currentSettings.expiredJumpToProfileEnabled,
         ) { result ->
             handleLaunchResult(result)
@@ -1379,6 +1386,12 @@ class FloatingTriggerService : Service() {
         if (roomListDialog != null) return
         dismissSubOrbMenu(scheduleHide = false)
         cancelAutoHide()
+
+        val repo = GiftBagRepository.getInstance(this)
+        if (repo.applyDailyAutoExpireIfNeeded() > 0) {
+            currentRooms = repo.getRoomsSnapshot()
+            recomputeQueueAndRender(SystemClock.elapsedRealtime(), System.currentTimeMillis(), forceRoomListRefresh = false)
+        }
 
         val wm = windowManager ?: return
         val dm = resources.displayMetrics
