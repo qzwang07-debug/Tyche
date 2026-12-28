@@ -18,6 +18,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
@@ -33,33 +35,39 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.example.giftbag.automation.GiftAccessibilityService
 import com.example.giftbag.capture.AccessibilityQuickCaptureRunner
 import com.example.giftbag.capture.ClipboardBridgeActivity
 import com.example.giftbag.capture.FloatingTriggerService
 import com.example.giftbag.capture.MonitorSessionBus
+import com.example.giftbag.capture.MonitorSessionState
 import com.example.giftbag.capture.ScreenCaptureService
 import com.example.giftbag.data.AppThemeMode
+import com.example.giftbag.data.FloatingOrbAutoHideOption
 import com.example.giftbag.data.GiftBagRepository
 import com.example.giftbag.data.Room
 import com.example.giftbag.launcher.DouyinHostResolver
@@ -79,10 +87,14 @@ import com.example.giftbag.ui.screens.HelpGuideOverlay
 import com.example.giftbag.ui.screens.MonitorScreen
 import com.example.giftbag.ui.screens.OcrRegionSettingsScreen
 import com.example.giftbag.ui.screens.PermissionStatusSnapshot
+import com.example.giftbag.ui.screens.QueueDisplayHelper
 import com.example.giftbag.ui.screens.RoomEditorScreen
 import com.example.giftbag.ui.screens.RoomSearchScreen
 import com.example.giftbag.ui.screens.SettingsScreen
+import com.example.giftbag.ui.screens.UiClockTick
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -140,27 +152,65 @@ private fun GiftReminderRoot(
     var isFirstLaunchGuide by remember { mutableStateOf(!settings.hasSeenOnboardingGuide) }
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
     val coroutineScope = rememberCoroutineScope()
-    var nowElapsed by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
-    var nowWall by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var permissions by remember { mutableStateOf(queryPermissions(context)) }
 
-    // Lightweight 1-second UI clock tick (checks daily auto-expire at most once per minute)
-    LaunchedEffect(Unit) {
-        var lastExpireCheckMinute = -1L
-        while (true) {
-            nowElapsed = SystemClock.elapsedRealtime()
-            nowWall = System.currentTimeMillis()
-            val minuteBucket = nowWall / 60_000L
-            if (minuteBucket != lastExpireCheckMinute) {
-                lastExpireCheckMinute = minuteBucket
-                repo.applyDailyAutoExpireIfNeeded(nowWall = nowWall, nowElapsed = nowElapsed)
+    // Isolated clock state: NEVER read at GiftReminderRoot! Only MonitorScreen & RoomSearchScreen read it.
+    val clockState = remember {
+        mutableStateOf(UiClockTick(SystemClock.elapsedRealtime(), System.currentTimeMillis()))
+    }
+    val clockTickProvider = remember { { clockState.value } }
+
+    var permissions by remember { mutableStateOf(queryPermissions(context)) }
+    val latestRooms by rememberUpdatedState(rooms)
+    val latestSettings by rememberUpdatedState(settings)
+    val latestMonitorState by rememberUpdatedState(monitorState)
+    val latestSearchOpen by rememberUpdatedState(searchOverlayOpen)
+    val latestDestination by rememberUpdatedState(destination)
+
+    // Lifecycle-gated & demand-driven UI clock:
+    // - Completely STOPPED when Activity is backgrounded (zero CPU wakeups!)
+    // - Uses snapshotFlow so pagerState.currentPage NEVER triggers GiftReminderRoot recompositions
+    // - Ticks at 1Hz ONLY when Monitor or Search is visible AND an active countdown exists
+    // - Sleeps 60s (or suspends completely) when idle or on Settings tab
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner, pagerState) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            snapshotFlow {
+                val visibleList = latestSearchOpen || (latestDestination is AppDestination.RootTabs && pagerState.currentPage == 0)
+                val activeMonitor = latestMonitorState is MonitorSessionState.WaitingManualLink
+                Triple(visibleList, activeMonitor, latestRooms to latestSettings.dailyAutoExpireEnabled)
             }
-            delay(1000L)
+                .distinctUntilChanged()
+                .collectLatest { (visibleList, activeMonitor, _) ->
+                    var lastExpireCheckMinute = -1L
+                    while (true) {
+                        val nowE = SystemClock.elapsedRealtime()
+                        val nowW = System.currentTimeMillis()
+                        clockState.value = UiClockTick(nowE, nowW)
+
+                        val minuteBucket = nowW / 60_000L
+                        if (latestSettings.dailyAutoExpireEnabled && minuteBucket != lastExpireCheckMinute) {
+                            lastExpireCheckMinute = minuteBucket
+                            repo.applyDailyAutoExpireIfNeeded(nowWall = nowW, nowElapsed = nowE)
+                        }
+
+                        val hasActive = activeMonitor ||
+                            QueueDisplayHelper.hasAnyActiveCountdown(latestRooms, nowE, nowW)
+
+                        if (hasActive && visibleList) {
+                            val msIntoSecond = nowE % 1000L
+                            delay((1000L - msIntoSecond).coerceIn(200L, 1000L))
+                        } else if (latestSettings.dailyAutoExpireEnabled) {
+                            delay(60_000L)
+                        } else {
+                            // Nothing ticking and no daily auto-expire: suspend completely until state changes!
+                            break
+                        }
+                    }
+                }
         }
     }
 
     // Refresh permission statuses & floating pill whenever returning from system settings
-    val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -168,8 +218,7 @@ private fun GiftReminderRoot(
                 repo.refresh()
                 repo.applyDailyAutoExpireIfNeeded()
                 FloatingTriggerService.sync(context, repo.getSettings().floatingTriggerEnabled)
-                nowElapsed = SystemClock.elapsedRealtime()
-                nowWall = System.currentTimeMillis()
+                clockState.value = UiClockTick(SystemClock.elapsedRealtime(), System.currentTimeMillis())
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -180,158 +229,269 @@ private fun GiftReminderRoot(
         FloatingTriggerService.sync(context, settings.floatingTriggerEnabled)
     }
 
-    val openHelpGuide: () -> Unit = {
-        isFirstLaunchGuide = false
-        helpOverlayOpen = true
-    }
-
-    val dismissHelpGuide: () -> Unit = {
-        helpOverlayOpen = false
-        isFirstLaunchGuide = false
-        if (!settings.hasSeenOnboardingGuide) {
-            repo.updateSettings { it.copy(hasSeenOnboardingGuide = true) }
+    // Stable remembered callbacks so MonitorScreen, SettingsScreen & BottomBar skip unnecessary recompositions
+    val openHelpGuide = remember {
+        {
+            isFirstLaunchGuide = false
+            helpOverlayOpen = true
         }
     }
 
-    BackHandler(
-        enabled = helpOverlayOpen || searchOverlayOpen || destination !is AppDestination.RootTabs || pagerState.currentPage != 0,
-    ) {
-        when {
-            helpOverlayOpen -> dismissHelpGuide()
-            searchOverlayOpen -> searchOverlayOpen = false
-            destination is AppDestination.RootTabs -> {
-                coroutineScope.launch {
+    val dismissHelpGuide = remember(repo) {
+        {
+            helpOverlayOpen = false
+            isFirstLaunchGuide = false
+            if (!latestSettings.hasSeenOnboardingGuide) {
+                repo.updateSettings { it.copy(hasSeenOnboardingGuide = true) }
+            }
+        }
+    }
+
+    val openDouyinRoom = remember(context, repo) {
+        { room: Room ->
+            val latestRoom = if (repo.applyDailyAutoExpireIfNeeded() > 0) {
+                repo.getRoom(room.id)?.room ?: room
+            } else {
+                room
+            }
+            DouyinLauncher.openRoom(
+                context = context,
+                room = latestRoom,
+                expiredJumpToProfile = latestSettings.expiredJumpToProfileEnabled,
+            ) { result ->
+                when (result) {
+                    LaunchResult.Success -> Unit
+                    LaunchResult.NotInstalled -> Toast.makeText(context, "未安装抖音客户端", Toast.LENGTH_SHORT).show()
+                    LaunchResult.InvalidUrl -> Toast.makeText(context, "直播间链接无效", Toast.LENGTH_SHORT).show()
+                    is LaunchResult.Failed -> Toast.makeText(context, "跳转失败：${result.reason}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    val toggleFloatingTrigger = remember(context, repo) {
+        { enabled: Boolean ->
+            if (enabled && !Settings.canDrawOverlays(context)) {
+                repo.updateSettings { it.copy(floatingTriggerEnabled = true) }
+                Toast.makeText(context, "请先授予悬浮窗权限", Toast.LENGTH_SHORT).show()
+                SystemSettingsNavigator.openOverlayPermissionSettings(context)
+            } else {
+                repo.updateSettings { it.copy(floatingTriggerEnabled = enabled) }
+                FloatingTriggerService.sync(context, enabled)
+            }
+        }
+    }
+
+    val toggleAutoFetchLink = remember(context, repo) {
+        { enabled: Boolean ->
+            repo.updateSettings { it.copy(autoFetchLinkEnabled = enabled) }
+            if (enabled && !GiftAccessibilityService.isEnabled(context)) {
+                Toast.makeText(context, "请先开启「Tyche」无障碍服务；未开启时会自动回退手动复制", Toast.LENGTH_LONG).show()
+                SystemSettingsNavigator.openAccessibilitySettings(context)
+            }
+        }
+    }
+
+    val onEditRoomCb = remember { { room: Room -> destination = AppDestination.EditRoom(room.id) } }
+    val onDeleteRoomCb = remember(context, repo) {
+        { room: Room ->
+            repo.deleteRoom(room.id)
+            GiftScheduler.scheduleNext(context)
+        }
+    }
+    val onAddRoomCb = remember { { destination = AppDestination.EditRoom(null) } }
+    val onPauseAllChangeCb = remember(context, repo) {
+        { paused: Boolean ->
+            repo.updateSettings { it.copy(allPaused = paused) }
+            GiftScheduler.scheduleNext(context)
+        }
+    }
+    val onReadClipboardQuickSaveCb = remember(context) {
+        {
+            context.startActivity(ClipboardBridgeActivity.startIntent(context, fromAutoFetch = false))
+        }
+    }
+    val onDismissSessionCb = remember { { MonitorSessionBus.clearSession() } }
+
+    // Remembered SettingsScreen callbacks (zero lambda churn across ticks & swipes!)
+    val onLeadSecondsChangeCb = remember(context, repo) {
+        { sec: Int ->
+            repo.updateSettings { it.copy(defaultLeadSeconds = sec) }
+            GiftScheduler.scheduleNext(context)
+        }
+    }
+    val onNotificationChangeCb: (Boolean) -> Unit = remember(repo) {
+        { enabled: Boolean ->
+            repo.updateSettings { it.copy(notificationEnabled = enabled) }
+        }
+    }
+    val onForceJumpChangeCb: (Boolean) -> Unit = remember(repo) {
+        { enabled: Boolean ->
+            repo.updateSettings { it.copy(forceJumpEnabled = enabled) }
+        }
+    }
+    val onSendTestNotificationCb = remember(context) {
+        {
+            val ok = GiftAlarmReceiver.sendTestNotification(context)
+            if (!ok) {
+                Toast.makeText(context, "请先授予通知权限", Toast.LENGTH_SHORT).show()
+                SystemSettingsNavigator.openNotificationSettings(context)
+            } else {
+                Toast.makeText(context, "已发送测试通知", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    val onFloatingAutoHideChangeCb: (FloatingOrbAutoHideOption) -> Unit = remember(repo) {
+        { option: FloatingOrbAutoHideOption ->
+            repo.updateSettings {
+                it.copy(floatingOrbConfig = it.floatingOrbConfig.copy(autoHideOption = option))
+            }
+        }
+    }
+    val onExpiredJumpToProfileChangeCb = remember(context, repo) {
+        { enabled: Boolean ->
+            repo.updateSettings { it.copy(expiredJumpToProfileEnabled = enabled) }
+            if (enabled && !latestSettings.powerSavingModeEnabled) {
+                DouyinHostResolver.prefetchMissingHostsAsync(
+                    context,
+                    repo.getRoomsSnapshot().map { it.room },
+                )
+            }
+        }
+    }
+    val onDailyAutoExpireEnabledChangeCb = remember(context, repo) {
+        { enabled: Boolean ->
+            repo.updateSettings { it.copy(dailyAutoExpireEnabled = enabled) }
+            if (enabled) {
+                val count = repo.applyDailyAutoExpireIfNeeded()
+                if (count > 0) {
+                    Toast.makeText(context, "已将 $count 个旧直播间标记为已失效", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+    val onDailyAutoExpireMinutesChangeCb = remember(context, repo) {
+        { minutes: Int ->
+            repo.updateSettings { it.copy(dailyAutoExpireMinutesOfDay = minutes) }
+            val count = repo.applyDailyAutoExpireIfNeeded()
+            if (count > 0) {
+                Toast.makeText(context, "已标记 $count 个旧直播间为已失效", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    val onOpenOcrRegionSettingsCb = remember { { destination = AppDestination.OcrRegion } }
+    val onOpenFloatingOrbSettingsCb = remember { { destination = AppDestination.FloatingOrbSettings } }
+    val onThemeModeChangeCb: (AppThemeMode) -> Unit = remember(repo) {
+        { mode: AppThemeMode ->
+            repo.updateSettings { it.copy(themeMode = mode) }
+        }
+    }
+    val onPowerSavingModeChangeCb: (Boolean) -> Unit = remember(repo) {
+        { enabled: Boolean ->
+            repo.updateSettings { it.copy(powerSavingModeEnabled = enabled) }
+        }
+    }
+    val onOpenNotificationsCb = remember(context) { { SystemSettingsNavigator.openNotificationSettings(context) } }
+    val onOpenExactAlarmCb = remember(context) { { SystemSettingsNavigator.openExactAlarmSettings(context) } }
+    val onOpenBatteryCb = remember(context) { { SystemSettingsNavigator.openBatteryOptimizationSettings(context) } }
+    val onOpenOverlaySettingsCb = remember(context) { { SystemSettingsNavigator.openOverlayPermissionSettings(context) } }
+    val onOpenAccessibilitySettingsCb = remember(context) { { SystemSettingsNavigator.openAccessibilitySettings(context) } }
+    val onOpenAutostartCb = remember(context) { { SystemSettingsNavigator.openAutostart(context) } }
+    val onOpenBackgroundPopupCb = remember(context) { { SystemSettingsNavigator.openBackgroundPopup(context) } }
+
+    val selectMonitorTab = remember(pagerState, coroutineScope) {
+        {
+            coroutineScope.launch {
+                if (latestSettings.powerSavingModeEnabled) {
+                    pagerState.scrollToPage(0)
+                } else {
                     pagerState.animateScrollToPage(
                         page = 0,
                         animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f),
                     )
                 }
             }
-            else -> {
-                destination = AppDestination.RootTabs
+            Unit
+        }
+    }
+    val selectSettingsTab = remember(pagerState, coroutineScope) {
+        {
+            coroutineScope.launch {
+                if (latestSettings.powerSavingModeEnabled) {
+                    pagerState.scrollToPage(1)
+                } else {
+                    pagerState.animateScrollToPage(
+                        page = 1,
+                        animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f),
+                    )
+                }
             }
+            Unit
+        }
+    }
+    val openSearchCb = remember { { searchOverlayOpen = true } }
+    val pageFractionProvider = remember(pagerState) {
+        { (pagerState.currentPage + pagerState.currentPageOffsetFraction).coerceIn(0f, 1f) }
+    }
+
+    val backEnabled by remember(pagerState) {
+        derivedStateOf {
+            helpOverlayOpen || searchOverlayOpen || destination !is AppDestination.RootTabs || pagerState.currentPage != 0
+        }
+    }
+    BackHandler(enabled = backEnabled) {
+        when {
+            helpOverlayOpen -> dismissHelpGuide()
+            searchOverlayOpen -> searchOverlayOpen = false
+            destination is AppDestination.RootTabs -> selectMonitorTab()
+            else -> destination = AppDestination.RootTabs
         }
     }
 
-    val openDouyinRoom: (Room) -> Unit = { room ->
-        val latestRoom = if (repo.applyDailyAutoExpireIfNeeded() > 0) {
-            repo.getRoom(room.id)?.room ?: room
-        } else {
-            room
-        }
-        DouyinLauncher.openRoom(
-            context = context,
-            room = latestRoom,
-            expiredJumpToProfile = settings.expiredJumpToProfileEnabled,
-        ) { result ->
-            when (result) {
-                LaunchResult.Success -> Unit
-                LaunchResult.NotInstalled -> Toast.makeText(context, "未安装抖音客户端", Toast.LENGTH_SHORT).show()
-                LaunchResult.InvalidUrl -> Toast.makeText(context, "直播间链接无效", Toast.LENGTH_SHORT).show()
-                is LaunchResult.Failed -> Toast.makeText(context, "跳转失败：${result.reason}", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    val toggleFloatingTrigger: (Boolean) -> Unit = { enabled ->
-        if (enabled && !Settings.canDrawOverlays(context)) {
-            repo.updateSettings { it.copy(floatingTriggerEnabled = true) }
-            Toast.makeText(context, "请先授予悬浮窗权限", Toast.LENGTH_SHORT).show()
-            SystemSettingsNavigator.openOverlayPermissionSettings(context)
-        } else {
-            repo.updateSettings { it.copy(floatingTriggerEnabled = enabled) }
-            FloatingTriggerService.sync(context, enabled)
-        }
-    }
-
-    val toggleAutoFetchLink: (Boolean) -> Unit = { enabled ->
-        repo.updateSettings { it.copy(autoFetchLinkEnabled = enabled) }
-        if (enabled && !GiftAccessibilityService.isEnabled(context)) {
-            Toast.makeText(context, "请先开启「Tyche」无障碍服务；未开启时会自动回退手动复制", Toast.LENGTH_LONG).show()
-            SystemSettingsNavigator.openAccessibilitySettings(context)
-        }
-    }
-
-    AppTheme(themeMode = settings.themeMode) {
+    val powerSaving = settings.powerSavingModeEnabled
+    AppTheme(themeMode = settings.themeMode, powerSavingMode = powerSaving) {
         val showBottomBar = destination is AppDestination.RootTabs && !searchOverlayOpen && !helpOverlayOpen
-        val pageFraction = (pagerState.currentPage + pagerState.currentPageOffsetFraction).coerceIn(0f, 1f)
         Box(modifier = Modifier.fillMaxSize()) {
             AppScaffold(
                 topBar = {
-                    when (val dest = destination) {
-                        is AppDestination.RootTabs -> AppTopBar(
-                            title = if (pagerState.currentPage == 0) "监控" else "设置",
-                            actions = {
-                                if (pagerState.currentPage == 0) {
-                                    AppIconButton(
-                                        icon = AppIcons.Add,
-                                        contentDescription = "添加直播间",
-                                        onClick = { destination = AppDestination.EditRoom(null) },
-                                    )
-                                } else {
-                                    AppIconButton(
-                                        icon = AppIcons.Help,
-                                        contentDescription = "使用帮助",
-                                        onClick = openHelpGuide,
-                                    )
-                                }
-                            },
-                        )
-
-                        is AppDestination.EditRoom -> AppTopBar(
-                            title = if (dest.roomId == null) "添加直播间" else "编辑直播间",
-                            navigationIcon = {
-                                AppIconButton(
-                                    icon = AppIcons.Back,
-                                    contentDescription = "返回",
-                                    onClick = { destination = AppDestination.RootTabs },
-                                )
-                            },
-                        )
-
-                        is AppDestination.OcrRegion -> AppTopBar(
-                            title = "OCR 识别区域",
-                            navigationIcon = {
-                                AppIconButton(
-                                    icon = AppIcons.Back,
-                                    contentDescription = "返回",
-                                    onClick = { destination = AppDestination.RootTabs },
-                                )
-                            },
-                        )
-
-                        is AppDestination.FloatingOrbSettings -> AppTopBar(
-                            title = "悬浮球手势",
-                            navigationIcon = {
-                                AppIconButton(
-                                    icon = AppIcons.Back,
-                                    contentDescription = "返回",
-                                    onClick = { destination = AppDestination.RootTabs },
-                                )
-                            },
-                        )
-                    }
+                    RootTopBar(
+                        destination = destination,
+                        pagerState = pagerState,
+                        onAddRoom = onAddRoomCb,
+                        onOpenHelp = openHelpGuide,
+                        onBack = { destination = AppDestination.RootTabs },
+                    )
                 },
                 bottomBar = {},
             ) { padding ->
-                val backdropLayer = rememberGraphicsLayer()
+                // In Power-Saving Mode skip backdropLayer recording completely (zero offscreen layer work!)
+                val backdropLayer = if (powerSaving) null else rememberGraphicsLayer()
                 val surfaceBg = MiuixTheme.colorScheme.surface
                 Box(modifier = Modifier.fillMaxSize()) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .drawWithContent {
-                                backdropLayer.record {
-                                    this@drawWithContent.drawContent()
-                                }
-                                drawLayer(backdropLayer)
-                            }
+                            .then(
+                                if (backdropLayer != null) {
+                                    Modifier.drawWithContent {
+                                        // Must use ContentDrawScope.record extension so drawContent() redirects into backdropLayer!
+                                        backdropLayer.record {
+                                            this@drawWithContent.drawContent()
+                                        }
+                                        drawLayer(backdropLayer)
+                                    }
+                                } else {
+                                    Modifier
+                                },
+                            )
                             .background(surfaceBg),
                     ) {
                         AnimatedContent(
                             targetState = destination,
                             transitionSpec = {
-                                if (targetState is AppDestination.RootTabs) {
+                                if (powerSaving) {
+                                    EnterTransition.None togetherWith ExitTransition.None
+                                } else if (targetState is AppDestination.RootTabs) {
                                     (fadeIn(tween(180)) + slideInHorizontally(tween(220)) { -it / 6 }) togetherWith
                                         (fadeOut(tween(160)) + slideOutHorizontally(tween(200)) { it / 6 })
                                 } else {
@@ -346,112 +506,50 @@ private fun GiftReminderRoot(
                                     state = pagerState,
                                     modifier = Modifier.fillMaxSize(),
                                     beyondViewportPageCount = 1,
+                                    key = { it },
                                 ) { page ->
                                     if (page == 0) {
                                         MonitorScreen(
                                             rooms = rooms,
                                             settings = settings,
                                             monitorState = monitorState,
-                                            nowElapsed = nowElapsed,
-                                            nowWall = nowWall,
+                                            clockTickProvider = clockTickProvider,
                                             contentPadding = padding,
-                                            onJumpRoom = { room -> openDouyinRoom(room) },
-                                            onEditRoom = { room -> destination = AppDestination.EditRoom(room.id) },
-                                            onDeleteRoom = { room ->
-                                                repo.deleteRoom(room.id)
-                                                GiftScheduler.scheduleNext(context)
-                                            },
-                                            onAddRoom = { destination = AppDestination.EditRoom(null) },
-                                            onPauseAllChange = { paused ->
-                                                repo.updateSettings { it.copy(allPaused = paused) }
-                                                GiftScheduler.scheduleNext(context)
-                                            },
-                                            onReadClipboardQuickSave = {
-                                                context.startActivity(ClipboardBridgeActivity.startIntent(context, fromAutoFetch = false))
-                                            },
+                                            onJumpRoom = openDouyinRoom,
+                                            onEditRoom = onEditRoomCb,
+                                            onDeleteRoom = onDeleteRoomCb,
+                                            onAddRoom = onAddRoomCb,
+                                            onPauseAllChange = onPauseAllChangeCb,
+                                            onReadClipboardQuickSave = onReadClipboardQuickSaveCb,
                                             onStopCapture = onStopCapture,
-                                            onDismissSession = { MonitorSessionBus.clearSession() },
+                                            onDismissSession = onDismissSessionCb,
                                         )
                                     } else {
                                         SettingsScreen(
                                             settings = settings,
                                             permissions = permissions,
                                             contentPadding = padding,
-                                            onLeadSecondsChange = { sec ->
-                                                repo.updateSettings { it.copy(defaultLeadSeconds = sec) }
-                                                GiftScheduler.scheduleNext(context)
-                                            },
-                                            onNotificationChange = { enabled ->
-                                                repo.updateSettings { it.copy(notificationEnabled = enabled) }
-                                            },
-                                            onForceJumpChange = { enabled ->
-                                                repo.updateSettings { it.copy(forceJumpEnabled = enabled) }
-                                            },
-                                            onSendTestNotification = {
-                                                val ok = GiftAlarmReceiver.sendTestNotification(context)
-                                                if (!ok) {
-                                                    Toast.makeText(context, "请先授予通知权限", Toast.LENGTH_SHORT).show()
-                                                    SystemSettingsNavigator.openNotificationSettings(context)
-                                                } else {
-                                                    Toast.makeText(context, "已发送测试通知", Toast.LENGTH_SHORT).show()
-                                                }
-                                            },
+                                            onLeadSecondsChange = onLeadSecondsChangeCb,
+                                            onNotificationChange = onNotificationChangeCb,
+                                            onForceJumpChange = onForceJumpChangeCb,
+                                            onSendTestNotification = onSendTestNotificationCb,
                                             onFloatingTriggerChange = toggleFloatingTrigger,
-                                            onFloatingAutoHideChange = { option ->
-                                                repo.updateSettings {
-                                                    it.copy(
-                                                        floatingOrbConfig = it.floatingOrbConfig.copy(
-                                                            autoHideOption = option,
-                                                        ),
-                                                    )
-                                                }
-                                            },
+                                            onFloatingAutoHideChange = onFloatingAutoHideChangeCb,
                                             onAutoFetchLinkChange = toggleAutoFetchLink,
-                                            onExpiredJumpToProfileChange = { enabled ->
-                                                repo.updateSettings { it.copy(expiredJumpToProfileEnabled = enabled) }
-                                                if (enabled) {
-                                                    DouyinHostResolver.prefetchMissingHostsAsync(
-                                                        context,
-                                                        repo.getRoomsSnapshot().map { it.room },
-                                                    )
-                                                }
-                                            },
-                                            onDailyAutoExpireEnabledChange = { enabled ->
-                                                repo.updateSettings { it.copy(dailyAutoExpireEnabled = enabled) }
-                                                if (enabled) {
-                                                    val count = repo.applyDailyAutoExpireIfNeeded()
-                                                    if (count > 0) {
-                                                        Toast.makeText(
-                                                            context,
-                                                            "已将 $count 个旧直播间标记为已失效",
-                                                            Toast.LENGTH_SHORT,
-                                                        ).show()
-                                                    }
-                                                }
-                                            },
-                                            onDailyAutoExpireMinutesChange = { minutes ->
-                                                repo.updateSettings { it.copy(dailyAutoExpireMinutesOfDay = minutes) }
-                                                val count = repo.applyDailyAutoExpireIfNeeded()
-                                                if (count > 0) {
-                                                    Toast.makeText(
-                                                        context,
-                                                        "已标记 $count 个旧直播间为已失效",
-                                                        Toast.LENGTH_SHORT,
-                                                    ).show()
-                                                }
-                                            },
-                                            onOpenOcrRegionSettings = { destination = AppDestination.OcrRegion },
-                                            onOpenFloatingOrbSettings = { destination = AppDestination.FloatingOrbSettings },
-                                            onThemeModeChange = { mode: AppThemeMode ->
-                                                repo.updateSettings { it.copy(themeMode = mode) }
-                                            },
-                                            onOpenNotifications = { SystemSettingsNavigator.openNotificationSettings(context) },
-                                            onOpenExactAlarm = { SystemSettingsNavigator.openExactAlarmSettings(context) },
-                                            onOpenBattery = { SystemSettingsNavigator.openBatteryOptimizationSettings(context) },
-                                            onOpenOverlaySettings = { SystemSettingsNavigator.openOverlayPermissionSettings(context) },
-                                            onOpenAccessibilitySettings = { SystemSettingsNavigator.openAccessibilitySettings(context) },
-                                            onOpenAutostart = { SystemSettingsNavigator.openAutostart(context) },
-                                            onOpenBackgroundPopup = { SystemSettingsNavigator.openBackgroundPopup(context) },
+                                            onExpiredJumpToProfileChange = onExpiredJumpToProfileChangeCb,
+                                            onDailyAutoExpireEnabledChange = onDailyAutoExpireEnabledChangeCb,
+                                            onDailyAutoExpireMinutesChange = onDailyAutoExpireMinutesChangeCb,
+                                            onOpenOcrRegionSettings = onOpenOcrRegionSettingsCb,
+                                            onOpenFloatingOrbSettings = onOpenFloatingOrbSettingsCb,
+                                            onThemeModeChange = onThemeModeChangeCb,
+                                            onPowerSavingModeChange = onPowerSavingModeChangeCb,
+                                            onOpenNotifications = onOpenNotificationsCb,
+                                            onOpenExactAlarm = onOpenExactAlarmCb,
+                                            onOpenBattery = onOpenBatteryCb,
+                                            onOpenOverlaySettings = onOpenOverlaySettingsCb,
+                                            onOpenAccessibilitySettings = onOpenAccessibilitySettingsCb,
+                                            onOpenAutostart = onOpenAutostartCb,
+                                            onOpenBackgroundPopup = onOpenBackgroundPopupCb,
                                             onOpenHelpGuide = openHelpGuide,
                                         )
                                     }
@@ -518,32 +616,16 @@ private fun GiftReminderRoot(
 
                     AnimatedVisibility(
                         visible = showBottomBar,
-                        enter = fadeIn(tween(160)),
-                        exit = fadeOut(tween(110)),
+                        enter = if (powerSaving) EnterTransition.None else fadeIn(tween(160)),
+                        exit = if (powerSaving) ExitTransition.None else fadeOut(tween(110)),
                         modifier = Modifier.align(Alignment.BottomCenter),
                     ) {
                         HyperOsGlassBottomBar(
-                            pageFraction = pageFraction,
+                            pageFractionProvider = pageFractionProvider,
                             backdropLayer = backdropLayer,
-                            onSelectMonitor = {
-                                coroutineScope.launch {
-                                    pagerState.animateScrollToPage(
-                                        page = 0,
-                                        animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f),
-                                    )
-                                }
-                            },
-                            onSelectSettings = {
-                                coroutineScope.launch {
-                                    pagerState.animateScrollToPage(
-                                        page = 1,
-                                        animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f),
-                                    )
-                                }
-                            },
-                            onOpenSearch = {
-                                searchOverlayOpen = true
-                            },
+                            onSelectMonitor = selectMonitorTab,
+                            onSelectSettings = selectSettingsTab,
+                            onOpenSearch = openSearchCb,
                         )
                     }
                 }
@@ -552,21 +634,28 @@ private fun GiftReminderRoot(
             // Full-screen overlay Search sheet: keeps HorizontalPager alive underneath (ZERO teardown stutter!)
             AnimatedVisibility(
                 visible = searchOverlayOpen,
-                enter = fadeIn(tween(180)) + slideInVertically(
-                    animationSpec = tween(220, easing = FastOutSlowInEasing),
-                    initialOffsetY = { it / 16 },
-                ),
-                exit = fadeOut(tween(140)) + slideOutVertically(
-                    animationSpec = tween(170, easing = FastOutLinearInEasing),
-                    targetOffsetY = { it / 18 },
-                ),
+                enter = if (powerSaving) {
+                    EnterTransition.None
+                } else {
+                    fadeIn(tween(180)) + slideInVertically(
+                        animationSpec = tween(220, easing = FastOutSlowInEasing),
+                        initialOffsetY = { it / 16 },
+                    )
+                },
+                exit = if (powerSaving) {
+                    ExitTransition.None
+                } else {
+                    fadeOut(tween(140)) + slideOutVertically(
+                        animationSpec = tween(170, easing = FastOutLinearInEasing),
+                        targetOffsetY = { it / 18 },
+                    )
+                },
             ) {
                 RoomSearchScreen(
                     rooms = rooms,
                     settings = settings,
-                    nowElapsed = nowElapsed,
-                    nowWall = nowWall,
-                    onJumpRoom = { room -> openDouyinRoom(room) },
+                    clockTickProvider = clockTickProvider,
+                    onJumpRoom = openDouyinRoom,
                     onEditRoom = { room ->
                         searchOverlayOpen = false
                         destination = AppDestination.EditRoom(room.id)
@@ -578,28 +667,102 @@ private fun GiftReminderRoot(
             // Full-screen interactive Help & First-Launch Onboarding Guide
             AnimatedVisibility(
                 visible = helpOverlayOpen,
-                enter = fadeIn(tween(180)) + slideInVertically(
-                    animationSpec = tween(220, easing = FastOutSlowInEasing),
-                    initialOffsetY = { it / 18 },
-                ),
-                exit = fadeOut(tween(140)) + slideOutVertically(
-                    animationSpec = tween(170, easing = FastOutLinearInEasing),
-                    targetOffsetY = { it / 18 },
-                ),
+                enter = if (powerSaving) {
+                    EnterTransition.None
+                } else {
+                    fadeIn(tween(180)) + slideInVertically(
+                        animationSpec = tween(220, easing = FastOutSlowInEasing),
+                        initialOffsetY = { it / 18 },
+                    )
+                },
+                exit = if (powerSaving) {
+                    ExitTransition.None
+                } else {
+                    fadeOut(tween(140)) + slideOutVertically(
+                        animationSpec = tween(170, easing = FastOutLinearInEasing),
+                        targetOffsetY = { it / 18 },
+                    )
+                },
             ) {
                 HelpGuideOverlay(
                     isFirstLaunch = isFirstLaunchGuide,
                     permissions = permissions,
-                    onOpenOverlaySettings = { SystemSettingsNavigator.openOverlayPermissionSettings(context) },
-                    onOpenAccessibilitySettings = { SystemSettingsNavigator.openAccessibilitySettings(context) },
-                    onOpenNotifications = { SystemSettingsNavigator.openNotificationSettings(context) },
-                    onOpenExactAlarm = { SystemSettingsNavigator.openExactAlarmSettings(context) },
-                    onOpenAutostart = { SystemSettingsNavigator.openAutostart(context) },
-                    onOpenBackgroundPopup = { SystemSettingsNavigator.openBackgroundPopup(context) },
+                    onOpenOverlaySettings = onOpenOverlaySettingsCb,
+                    onOpenAccessibilitySettings = onOpenAccessibilitySettingsCb,
+                    onOpenNotifications = onOpenNotificationsCb,
+                    onOpenExactAlarm = onOpenExactAlarmCb,
+                    onOpenAutostart = onOpenAutostartCb,
+                    onOpenBackgroundPopup = onOpenBackgroundPopupCb,
                     onDismiss = dismissHelpGuide,
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun RootTopBar(
+    destination: AppDestination,
+    pagerState: PagerState,
+    onAddRoom: () -> Unit,
+    onOpenHelp: () -> Unit,
+    onBack: () -> Unit,
+) {
+    when (destination) {
+        is AppDestination.RootTabs -> {
+            val isMonitor by remember(pagerState) { derivedStateOf { pagerState.currentPage == 0 } }
+            AppTopBar(
+                title = if (isMonitor) "监控" else "设置",
+                actions = {
+                    if (isMonitor) {
+                        AppIconButton(
+                            icon = AppIcons.Add,
+                            contentDescription = "添加直播间",
+                            onClick = onAddRoom,
+                        )
+                    } else {
+                        AppIconButton(
+                            icon = AppIcons.Help,
+                            contentDescription = "使用帮助",
+                            onClick = onOpenHelp,
+                        )
+                    }
+                },
+            )
+        }
+
+        is AppDestination.EditRoom -> AppTopBar(
+            title = if (destination.roomId == null) "添加直播间" else "编辑直播间",
+            navigationIcon = {
+                AppIconButton(
+                    icon = AppIcons.Back,
+                    contentDescription = "返回",
+                    onClick = onBack,
+                )
+            },
+        )
+
+        is AppDestination.OcrRegion -> AppTopBar(
+            title = "OCR 识别区域",
+            navigationIcon = {
+                AppIconButton(
+                    icon = AppIcons.Back,
+                    contentDescription = "返回",
+                    onClick = onBack,
+                )
+            },
+        )
+
+        is AppDestination.FloatingOrbSettings -> AppTopBar(
+            title = "悬浮球手势",
+            navigationIcon = {
+                AppIconButton(
+                    icon = AppIcons.Back,
+                    contentDescription = "返回",
+                    onClick = onBack,
+                )
+            },
+        )
     }
 }
 

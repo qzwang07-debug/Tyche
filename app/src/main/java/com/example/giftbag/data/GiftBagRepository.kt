@@ -47,6 +47,7 @@ class GiftBagRepository private constructor(context: Context) {
         enabled: Boolean = true,
         priority: Int = 5,
         leadSecondsOverride: Int? = null,
+        lastPrizeName: String? = null,
     ): Room = synchronized(lock) {
         val saved = database.upsertRoom(
             id = id,
@@ -55,6 +56,7 @@ class GiftBagRepository private constructor(context: Context) {
             enabled = enabled,
             priority = priority,
             leadSecondsOverride = leadSecondsOverride,
+            lastPrizeName = lastPrizeName,
         )
         refresh()
         if (getSettings().expiredJumpToProfileEnabled && saved.hostSecUserId.isNullOrBlank()) {
@@ -142,6 +144,7 @@ class GiftBagRepository private constructor(context: Context) {
         observedAt: Long = System.currentTimeMillis(),
         observedElapsedRealtime: Long = SystemClock.elapsedRealtime(),
         status: EventStatus = EventStatus.SCHEDULED,
+        prizeName: String? = null,
     ): GiftEvent? = synchronized(lock) {
         if (database.getRoomWithEvent(roomId) == null) return null
         val safeSeconds = remainingSeconds.coerceAtLeast(0)
@@ -161,6 +164,9 @@ class GiftBagRepository private constructor(context: Context) {
             source = source,
         )
         val stored = database.upsertActiveEventForRoom(event)
+        if (!prizeName.isNullOrBlank()) {
+            database.updateRoomLastPrizeName(roomId, prizeName)
+        }
         refresh()
         stored
     }

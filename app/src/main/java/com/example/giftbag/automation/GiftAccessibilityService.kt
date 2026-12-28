@@ -182,16 +182,18 @@ class GiftAccessibilityService : AccessibilityService() {
     fun readLiveRoomHeaderName(): String? {
         val (screenW, screenH) = screenDimensions()
         val rect = Rect()
-        val maxY = (screenH * 0.14f).toInt()
-        val minY = (screenH * 0.03f).toInt()
-        val maxX = (screenW * 0.72f).toInt()
+        val maxY = (screenH * 0.102f).toInt()
+        val minY = (screenH * 0.052f).toInt()
+        val minX = (screenW * 0.09f).toInt()
+        val maxX = (screenW * 0.28f).toInt()
         val ignoreWords = listOf(
             "关注", "已关注", "粉丝团", "在线", "人气", "小时榜", "点赞",
             "本场点赞", "推荐", "直播", "购物", "关闭", "分享", "超级福袋",
-            "抖音旗舰", "服务保障", "带货总榜", "官方自营",
+            "抖音旗舰", "服务保障", "带货总榜", "官方自营", "抖音商城",
         )
         val ignoreSubstrings = listOf(
             "好评率", "人搜过", "无理由退货", "加购过", "人已买", "万人", "推荐榜", "配件榜",
+            "狂欢季", "年终狂欢", "新年焕新", "年货节", "人气榜", "纸品榜",
         )
         var best: String? = null
         var bestScore = -1
@@ -205,7 +207,7 @@ class GiftAccessibilityService : AccessibilityService() {
                 val raw = node.text?.toString()?.trim().orEmpty()
                 if (raw.length in 2..28) {
                     node.getBoundsInScreen(rect)
-                    if (!rect.isEmpty && rect.centerY() in minY..maxY && rect.left < maxX) {
+                    if (!rect.isEmpty && rect.centerY() in minY..maxY && rect.left in minX..maxX) {
                         val cleaned = raw.replace("\n", " ").trim()
                         val isPureNumberOrStat = cleaned.matches(Regex("^[0-9.,万wW+%:：\\s人]+$"))
                         val isIgnored = ignoreWords.any { cleaned == it || cleaned.startsWith("本场") || cleaned.endsWith("赞") } ||
@@ -259,6 +261,8 @@ class GiftAccessibilityService : AccessibilityService() {
     }
 
     fun pressBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
+
+    fun lockScreenNow(): Boolean = performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
 
     fun tapShareButton(): Boolean {
         if (isShareSheetOpen()) return true

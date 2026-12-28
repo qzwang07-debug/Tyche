@@ -28,8 +28,13 @@ android {
         applicationId = "com.example.giftbag"
         minSdk = 30
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.0.3"
+    }
+
+    // Strip ~75 unused Play Services / AndroidX locales from resources.arsc
+    androidResources {
+        localeFilters += listOf("zh", "zh-rCN", "en")
     }
 
     signingConfigs {
@@ -45,10 +50,21 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
+        }
+        // Local R8-minified build signed with debug keystore for zero-data-loss performance testing
+        create("perf") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
         }
     }
 
@@ -69,7 +85,26 @@ android {
     }
 
     packaging {
-        resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        // Compress ML Kit native .so libs & classes.dex inside direct-download APKs (~60% smaller!)
+        jniLibs {
+            useLegacyPackaging = true
+        }
+        dex {
+            useLegacyPackaging = true
+        }
+        resources {
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/LICENSE*",
+                "/META-INF/NOTICE*",
+                "/META-INF/DEPENDENCIES",
+                "/META-INF/*.version",
+                "/META-INF/*.kotlin_module",
+                "/META-INF/com/android/build/gradle/app-metadata.properties",
+                "/DebugProbesKt.bin",
+                "/kotlin-tooling-metadata.json",
+            )
+        }
     }
 
     compileOptions {

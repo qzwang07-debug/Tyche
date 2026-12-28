@@ -563,7 +563,19 @@ class ScreenCaptureService : Service() {
                 )
 
                 if (quickMode) {
-                    handleQuickModeConfirmed(engine, confirmedCandidate, result.observedElapsedMs)
+                    val prizeName = if (confirmedCandidate.isSuperGiftSheet) {
+                        runCatching {
+                            val (pBmp, pRect) = FramePreprocessor.cropSuperGiftPrizeStrip(frame, confirmedCandidate.bounds)
+                            try {
+                                DouyinVisualLocator.extractGiftPrizeName(engine.recognize(pBmp, pRect))
+                            } finally {
+                                pBmp.recycle()
+                            }
+                        }.getOrNull()
+                    } else {
+                        null
+                    }
+                    handleQuickModeConfirmed(engine, confirmedCandidate, result.observedElapsedMs, prizeName)
                     return
                 }
 
@@ -630,6 +642,7 @@ class ScreenCaptureService : Service() {
         engine: OcrEngine,
         candidate: CountdownCandidate,
         observedElapsedMs: Long,
+        detectedPrizeName: String? = null,
     ) {
         val observedWallMs = System.currentTimeMillis()
         val labelName = detectedRoomName ?: "当前直播间"
@@ -654,6 +667,7 @@ class ScreenCaptureService : Service() {
                 observedAt = observedWallMs,
                 observedElapsedRealtime = observedElapsedMs,
                 status = EventStatus.SCHEDULED,
+                prizeName = detectedPrizeName,
             )
             GiftScheduler.scheduleNext(this)
             MonitorSessionBus.update(
@@ -679,6 +693,7 @@ class ScreenCaptureService : Service() {
                 engine = engine,
                 accessibility = accessibility,
                 labelName = labelName,
+                detectedPrizeName = detectedPrizeName,
                 candidate = candidate,
                 observedElapsedMs = observedElapsedMs,
                 observedWallMs = observedWallMs,
@@ -697,6 +712,7 @@ class ScreenCaptureService : Service() {
                 roi = candidate.bounds,
                 rawText = candidate.rawText,
                 statusMessage = "已锁定 ${formatSeconds(candidate.seconds)}，请点分享→复制链接后点悬浮条入队",
+                prizeName = detectedPrizeName,
             ),
         )
         postResultNotification(
@@ -710,6 +726,7 @@ class ScreenCaptureService : Service() {
         engine: OcrEngine,
         accessibility: GiftAccessibilityService,
         labelName: String,
+        detectedPrizeName: String?,
         candidate: CountdownCandidate,
         observedElapsedMs: Long,
         observedWallMs: Long,
@@ -726,6 +743,7 @@ class ScreenCaptureService : Service() {
                     roi = candidate.bounds,
                     rawText = candidate.rawText,
                     statusMessage = msg,
+                    prizeName = detectedPrizeName,
                 ),
             )
         }
@@ -850,6 +868,7 @@ class ScreenCaptureService : Service() {
                         roi = candidate.bounds,
                         rawText = candidate.rawText,
                         statusMessage = "正在读取剪贴板链接并入队…",
+                        prizeName = detectedPrizeName,
                     ),
                 )
                 stopAndFinish(cancelled = false)
@@ -867,6 +886,7 @@ class ScreenCaptureService : Service() {
 
             fallbackToManualLink(
                 labelName = labelName,
+                detectedPrizeName = detectedPrizeName,
                 candidate = candidate,
                 observedElapsedMs = observedElapsedMs,
                 observedWallMs = observedWallMs,
@@ -875,6 +895,7 @@ class ScreenCaptureService : Service() {
         } catch (_: Throwable) {
             fallbackToManualLink(
                 labelName = labelName,
+                detectedPrizeName = detectedPrizeName,
                 candidate = candidate,
                 observedElapsedMs = observedElapsedMs,
                 observedWallMs = observedWallMs,
@@ -885,6 +906,7 @@ class ScreenCaptureService : Service() {
 
     private fun fallbackToManualLink(
         labelName: String,
+        detectedPrizeName: String?,
         candidate: CountdownCandidate,
         observedElapsedMs: Long,
         observedWallMs: Long,
@@ -901,6 +923,7 @@ class ScreenCaptureService : Service() {
                 rawText = candidate.rawText,
                 statusMessage = error,
                 autoFetchError = error,
+                prizeName = detectedPrizeName,
             ),
         )
         postResultNotification(

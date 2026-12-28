@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -37,6 +38,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
@@ -50,12 +52,12 @@ import com.example.giftbag.data.Room
 import com.example.giftbag.data.RoomSearchMatcher
 import com.example.giftbag.data.RoomWithEvent
 import com.example.giftbag.ui.components.AppCard
-import com.example.giftbag.ui.components.AppGroupedCard
 import com.example.giftbag.ui.components.AppIcons
 import com.example.giftbag.ui.components.AppInsetDivider
 import com.example.giftbag.ui.components.CountdownText
 import com.example.giftbag.ui.components.LiquidGlassSphereButton
 import com.example.giftbag.ui.components.LiquidGlassSphereShader
+import com.example.giftbag.ui.components.LocalPowerSavingMode
 import com.example.giftbag.ui.components.LocalStatusPalette
 import kotlinx.coroutines.delay
 import top.yukonga.miuix.kmp.basic.Icon
@@ -64,13 +66,16 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private enum class SearchQuickFilter { NONE, ACTIVE, ENDED }
 
+private val SearchTopShape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)
+private val SearchBottomShape = RoundedCornerShape(bottomStart = 18.dp, bottomEnd = 18.dp)
+private val SearchSingleShape = RoundedCornerShape(18.dp)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RoomSearchScreen(
     rooms: List<RoomWithEvent>,
     settings: AppSettings,
-    nowElapsed: Long,
-    nowWall: Long,
+    clockTickProvider: () -> UiClockTick,
     onJumpRoom: (Room) -> Unit,
     onEditRoom: (Room) -> Unit,
     onClose: () -> Unit,
@@ -80,11 +85,16 @@ fun RoomSearchScreen(
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val palette = LocalStatusPalette.current
+    val powerSaving = LocalPowerSavingMode.current
+
+    val tick = clockTickProvider()
+    val nowElapsed = tick.elapsedMs
+    val nowWall = tick.wallMs
 
     LaunchedEffect(Unit) {
-        // Wait until the search overlay's 220ms entry transition finishes before opening IME
-        // so the keyboard rise never competes with page animation frames.
-        delay(235L)
+        if (!powerSaving) {
+            delay(235L)
+        }
         runCatching { focusRequester.requestFocus() }
         keyboard?.show()
     }
@@ -217,11 +227,14 @@ fun RoomSearchScreen(
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(0.dp),
         ) {
             if (query.isBlank()) {
-                item(key = "quick_chips") {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                item(key = "quick_chips", contentType = "chips") {
+                    Column(
+                        modifier = Modifier.padding(bottom = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
                         Text(
                             text = "您可以搜",
                             fontSize = 13.sp,
@@ -258,18 +271,18 @@ fun RoomSearchScreen(
                     }
                 }
             } else {
-                item(key = "result_count") {
+                item(key = "result_count", contentType = "count") {
                     Text(
                         text = "找到 ${displayedItems.size} 个直播间",
                         fontSize = 13.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        modifier = Modifier.padding(start = 4.dp),
+                        modifier = Modifier.padding(start = 4.dp, bottom = 12.dp),
                     )
                 }
             }
 
             if (displayedItems.isEmpty()) {
-                item(key = "empty_search") {
+                item(key = "empty_search", contentType = "empty") {
                     AppCard(
                         modifier = Modifier.fillMaxWidth(),
                         insideMargin = PaddingValues(horizontal = 20.dp, vertical = 28.dp),
@@ -287,29 +300,43 @@ fun RoomSearchScreen(
                     }
                 }
             } else {
-                item(key = "search_results_group") {
-                    AppGroupedCard(modifier = Modifier.fillMaxWidth()) {
-                        displayedItems.forEachIndexed { index, item ->
-                            SearchResultRow(
-                                item = item,
-                                onJump = {
-                                    keyboard?.hide()
-                                    onJumpRoom(item.entry.room)
-                                },
-                                onEdit = {
-                                    keyboard?.hide()
-                                    onEditRoom(item.entry.room)
-                                },
-                            )
-                            if (index < displayedItems.lastIndex) {
-                                AppInsetDivider()
-                            }
+                val lastIdx = displayedItems.lastIndex
+                itemsIndexed(
+                    items = displayedItems,
+                    key = { _, item -> item.entry.room.id },
+                    contentType = { _, _ -> "search_row" },
+                ) { index, item ->
+                    val rowShape = when {
+                        index == 0 && index == lastIdx -> SearchSingleShape
+                        index == 0 -> SearchTopShape
+                        index == lastIdx -> SearchBottomShape
+                        else -> RectangleShape
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(rowShape)
+                            .background(MiuixTheme.colorScheme.surfaceContainer),
+                    ) {
+                        SearchResultRow(
+                            item = item,
+                            onJump = {
+                                keyboard?.hide()
+                                onJumpRoom(item.entry.room)
+                            },
+                            onEdit = {
+                                keyboard?.hide()
+                                onEditRoom(item.entry.room)
+                            },
+                        )
+                        if (index < lastIdx) {
+                            AppInsetDivider()
                         }
                     }
                 }
             }
 
-            item(key = "bottom_pad") {
+            item(key = "bottom_pad", contentType = "spacer") {
                 Spacer(Modifier.height(16.dp))
             }
         }
@@ -406,7 +433,21 @@ private fun SearchResultRow(
                     QueueRowState.IDLE -> Text("未计时", fontSize = 12.5.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                 }
             }
-            Spacer(Modifier.height(7.dp))
+            val prizeName = room.lastPrizeName
+            if (!prizeName.isNullOrBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = prizeName,
+                    fontSize = 12.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(5.dp))
+            } else {
+                Spacer(Modifier.height(7.dp))
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()

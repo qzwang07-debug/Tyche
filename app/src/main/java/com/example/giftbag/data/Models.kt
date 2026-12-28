@@ -1,6 +1,7 @@
 package com.example.giftbag.data
 
 import android.graphics.RectF
+import androidx.compose.runtime.Immutable
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -26,6 +27,7 @@ enum class AppThemeMode {
     DARK,
 }
 
+@Immutable
 data class NormalizedRect(
     val left: Float,
     val top: Float,
@@ -100,6 +102,7 @@ object LeadTimePolicy {
     }
 }
 
+@Immutable
 data class Room(
     val id: Long,
     val name: String,
@@ -113,11 +116,13 @@ data class Room(
     val linkUpdatedAt: Long = updatedAt,
     val linkExpired: Boolean = false,
     val hostSecUserId: String? = null,
+    val lastPrizeName: String? = null,
 ) {
     fun effectiveLeadSeconds(defaultLeadSeconds: Int): Int =
         LeadTimePolicy.normalize(leadSecondsOverride ?: defaultLeadSeconds)
 }
 
+@Immutable
 data class GiftEvent(
     val id: Long,
     val roomId: Long,
@@ -141,6 +146,7 @@ data class GiftEvent(
     }
 }
 
+@Immutable
 data class RoomWithEvent(
     val room: Room,
     val event: GiftEvent?,
@@ -165,6 +171,7 @@ enum class FloatingOrbAutoHideOption(
     NEVER(null, "不隐藏"),
 }
 
+@Immutable
 data class FloatingOrbConfig(
     val gesturesEnabled: Boolean = true,
     val swipeDownAction: FloatingShortcutAction = FloatingShortcutAction.CAPTURE,
@@ -186,12 +193,14 @@ object DailyAutoExpireDefaults {
     }
 }
 
+@Immutable
 data class AppSettings(
     val defaultLeadSeconds: Int = LeadTimePolicy.DEFAULT_SECONDS,
     val notificationEnabled: Boolean = true,
     val forceJumpEnabled: Boolean = false,
     val allPaused: Boolean = false,
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    val powerSavingModeEnabled: Boolean = false,
     val floatingTriggerEnabled: Boolean = false,
     val autoFetchLinkEnabled: Boolean = false,
     val expiredJumpToProfileEnabled: Boolean = false,

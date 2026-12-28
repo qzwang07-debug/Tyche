@@ -14,7 +14,7 @@ import kotlin.math.roundToInt
 
 object FramePreprocessor {
     val TOP_BADGE_STRIP = NormalizedRect(0f, 0.07f, 0.62f, 0.34f)
-    val TOP_HEADER_STRIP = NormalizedRect(0.10f, 0.05f, 0.65f, 0.13f)
+    val TOP_HEADER_STRIP = NormalizedRect(0.105f, 0.056f, 0.475f, 0.110f)
     val SUPER_GIFT_SHEET_STRIP = NormalizedRect(0f, 0.48f, 1f, 0.74f)
     val SHARE_SHEET_STRIP = NormalizedRect(0f, 0.52f, 1f, 0.98f)
     private const val MAX_OCR_WIDTH = 720
@@ -40,11 +40,28 @@ object FramePreprocessor {
     }
 
     fun cropTopHeaderStrip(frame: Bitmap): Pair<Bitmap, NormalizedRect> {
-        return cropAndEnhance(frame, TOP_HEADER_STRIP, marginRatio = 0f, targetMinHeight = 140, upscaleFactor = 1.2f)
+        // Keep contrast neutral (1.0f) so white header text over bright backdrops never washes out
+        return cropAndEnhance(frame, TOP_HEADER_STRIP, marginRatio = 0f, targetMinHeight = 180, upscaleFactor = 2.0f, contrast = 1.0f)
     }
 
     fun cropSuperGiftSheetStrip(frame: Bitmap): Pair<Bitmap, NormalizedRect> {
         return cropAndEnhance(frame, SUPER_GIFT_SHEET_STRIP, marginRatio = 0f, targetMinHeight = 320, upscaleFactor = 1.15f)
+    }
+
+    /**
+     * Crops the prize-title area inside Douyin's 「超级福袋」 sheet anchored right below
+     * the confirmed countdown row (`X: 0.295..0.965`, avoiding the left thumbnail box).
+     */
+    fun cropSuperGiftPrizeStrip(frame: Bitmap, countdownBounds: NormalizedRect): Pair<Bitmap, NormalizedRect> {
+        val top = (countdownBounds.bottom + 0.006f).coerceIn(0.55f, 0.74f)
+        val bottom = (countdownBounds.bottom + 0.105f).coerceIn(top + 0.06f, 0.84f)
+        val rect = NormalizedRect(
+            left = 0.295f,
+            top = top,
+            right = 0.965f,
+            bottom = bottom,
+        ).clamped()
+        return cropAndEnhance(frame, rect, marginRatio = 0f, targetMinHeight = 200, upscaleFactor = 1.8f)
     }
 
     fun cropShareSheetStrip(frame: Bitmap): Pair<Bitmap, NormalizedRect> {
@@ -70,6 +87,7 @@ object FramePreprocessor {
         marginRatio: Float,
         targetMinHeight: Int,
         upscaleFactor: Float,
+        contrast: Float = 1.18f,
     ): Pair<Bitmap, NormalizedRect> {
         val expanded = if (marginRatio > 0f) roi.expanded(marginRatio, marginRatio * 1.4f) else roi.clamped()
         val left = (expanded.left * frame.width).roundToInt().coerceIn(0, frame.width - 1)
@@ -98,18 +116,18 @@ object FramePreprocessor {
 
         val output = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(output)
-        val contrast = 1.18f
-        val translate = (-0.5f * contrast + 0.5f) * 255f
-        val matrix = ColorMatrix(
-            floatArrayOf(
-                contrast, 0f, 0f, 0f, translate,
-                0f, contrast, 0f, 0f, translate,
-                0f, 0f, contrast, 0f, translate,
-                0f, 0f, 0f, 1f, 0f,
-            ),
-        )
-        val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
-            colorFilter = ColorMatrixColorFilter(matrix)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        if (contrast != 1.0f) {
+            val translate = (-0.5f * contrast + 0.5f) * 255f
+            val matrix = ColorMatrix(
+                floatArrayOf(
+                    contrast, 0f, 0f, 0f, translate,
+                    0f, contrast, 0f, 0f, translate,
+                    0f, 0f, contrast, 0f, translate,
+                    0f, 0f, 0f, 1f, 0f,
+                ),
+            )
+            paint.colorFilter = ColorMatrixColorFilter(matrix)
         }
         val src = android.graphics.Rect(left, top, right, bottom)
         val dst = android.graphics.Rect(0, 0, outW, outH)

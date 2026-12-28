@@ -36,6 +36,7 @@ object FloatingOrbLogic {
         sessionState: MonitorSessionState,
         fastestRemainingMs: Long?,
         nowElapsed: Long,
+        powerSavingMode: Boolean = false,
     ): OrbDialDisplay {
         return when (sessionState) {
             is MonitorSessionState.Scanning -> OrbDialDisplay(
@@ -59,7 +60,7 @@ object FloatingOrbLogic {
                 val text = if (remSec >= 60) "${remSec / 60}" else "${remSec}s"
                 OrbDialDisplay(
                     centerText = text,
-                    sweepDegrees = (arcSec / 60f) * 360f,
+                    sweepDegrees = if (powerSavingMode) 0f else (arcSec / 60f) * 360f,
                     tone = OrbTone.WAITING_LINK,
                     hasActiveCountdown = true,
                 )
@@ -81,9 +82,13 @@ object FloatingOrbLogic {
             -> {
                 if (fastestRemainingMs != null && fastestRemainingMs > 0L) {
                     val totalSeconds = ((fastestRemainingMs + 999L) / 1000L).toInt().coerceAtLeast(1)
-                    val modMs = fastestRemainingMs % 60_000L
-                    val secondsFrac = if (modMs == 0L) 60f else (modMs / 1000f)
-                    val sweep = (secondsFrac / 60f).coerceIn(0f, 1f) * 360f
+                    val sweep = if (powerSavingMode) {
+                        0f
+                    } else {
+                        val modMs = fastestRemainingMs % 60_000L
+                        val secondsFrac = if (modMs == 0L) 60f else (modMs / 1000f)
+                        (secondsFrac / 60f).coerceIn(0f, 1f) * 360f
+                    }
                     val centerText = if (totalSeconds >= 60) "${totalSeconds / 60}" else "${totalSeconds}s"
                     val tone = when {
                         totalSeconds <= 15 -> OrbTone.RED

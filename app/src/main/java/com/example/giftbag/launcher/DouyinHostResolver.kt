@@ -3,6 +3,7 @@ package com.example.giftbag.launcher
 import android.content.Context
 import com.example.giftbag.data.GiftBagRepository
 import com.example.giftbag.data.Room
+import com.example.giftbag.data.SettingsStore
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
@@ -109,6 +110,8 @@ object DouyinHostResolver {
 
     fun prefetchMissingHostsAsync(context: Context, rooms: List<Room>) {
         val appContext = context.applicationContext
+        // Extreme power saving: never fire background HEAD network requests when Power-Saving Mode is ON
+        if (SettingsStore.powerSavingModeEnabled(appContext)) return
         val pending = rooms.filter { it.hostSecUserId.isNullOrBlank() && isAllowedDouyinUrl(it.url) }
         if (pending.isEmpty()) return
         for (room in pending) {

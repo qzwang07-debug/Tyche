@@ -9,21 +9,24 @@ object RoomSearchMatcher {
 
         val lowerQuery = query.lowercase()
         val nameLower = room.name.lowercase()
+        val prizeLower = room.lastPrizeName.orEmpty().lowercase()
         val urlLower = room.url.lowercase()
 
         // Rank 0: direct contiguous substring match on room name
         if (nameLower.contains(lowerQuery)) return 0
 
-        // Rank 1: all whitespace-separated tokens match name or url
+        // Rank 1: direct substring match on last prize name OR all whitespace-separated tokens match
+        if (prizeLower.isNotEmpty() && prizeLower.contains(lowerQuery)) return 1
         val tokens = lowerQuery.split(Regex("\\s+")).filter { it.isNotEmpty() }
-        if (tokens.size >= 2 && tokens.all { nameLower.contains(it) || urlLower.contains(it) }) {
+        if (tokens.size >= 2 && tokens.all { nameLower.contains(it) || prizeLower.contains(it) || urlLower.contains(it) }) {
             return 1
         }
 
-        // Rank 2: ordered character subsequence match on whitespace-stripped room name
+        // Rank 2: ordered character subsequence match on whitespace-stripped room name or prize
         val compactQuery = lowerQuery.filterNot { it.isWhitespace() }
         val compactName = nameLower.filterNot { it.isWhitespace() }
-        if (compactQuery.isNotEmpty() && isSubsequence(compactQuery, compactName)) {
+        val compactPrize = prizeLower.filterNot { it.isWhitespace() }
+        if (compactQuery.isNotEmpty() && (isSubsequence(compactQuery, compactName) || isSubsequence(compactQuery, compactPrize))) {
             return 2
         }
 

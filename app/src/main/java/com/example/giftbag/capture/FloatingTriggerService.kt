@@ -42,6 +42,8 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewOutlineProvider
 import android.view.Window
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
@@ -54,6 +56,7 @@ import android.widget.Toast
 import com.example.giftbag.automation.GiftAccessibilityService
 import com.example.giftbag.data.AppSettings
 import com.example.giftbag.data.AppThemeMode
+import com.example.giftbag.data.EventStatus
 import com.example.giftbag.data.FloatingShortcutAction
 import com.example.giftbag.data.GiftBagRepository
 import com.example.giftbag.data.NormalizedRect
@@ -71,6 +74,9 @@ import com.example.giftbag.ui.components.formatSecondsMMSS
 import com.example.giftbag.ui.screens.QueueDisplayHelper
 import com.example.giftbag.ui.screens.QueueDisplayItem
 import com.example.giftbag.ui.screens.QueueRowState
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -135,6 +141,23 @@ class FloatingTriggerService : Service() {
     )
 
     private var roiOverlayContainer: FrameLayout? = null
+    private var afkOverlayRoot: FrameLayout? = null
+    private var afkOverlayParams: WindowManager.LayoutParams? = null
+    private var afkHudContainer: LinearLayout? = null
+    private var afkClockTv: TextView? = null
+    private var afkStatusTv: TextView? = null
+    private var afkSubStatusTv: TextView? = null
+    private var afkUnlockHintTv: TextView? = null
+    private var afkAutoLockArmed: Boolean = false
+    private var afkLatestDrawElapsedMs: Long = 0L
+    private var afkLockPending: Boolean = false
+    private var afkPeekVisible: Boolean = false
+    private var afkPeekIndex: Int = 0
+    private val afkClockFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
+    private val afkFadeOutRunnable = Runnable { fadeAfkHudOut() }
+    private val afkReassertRunnable = Runnable { applyAfkSystemBarHide() }
+    private val afkPostLockDismissRunnable = Runnable { dismissAfkOverlay(restoreOrb = true) }
+
     private var alertBannerDialog: Dialog? = null
     private var alertBannerCard: View? = null
     private var alertBannerAnimator: ValueAnimator? = null
@@ -149,6 +172,7 @@ class FloatingTriggerService : Service() {
     private var currentSettings: AppSettings = AppSettings()
     private var sortedQueue: List<QueueDisplayItem> = emptyList()
     private var lastAppliedDarkTheme: Boolean? = null
+    private var lastAppliedPowerSaving: Boolean? = null
 
     private val autoHideRunnable = Runnable {
         if (canAutoTuck()) {
@@ -161,27 +185,49 @@ class FloatingTriggerService : Service() {
             val nowElapsed = SystemClock.elapsedRealtime()
             val nowWall = System.currentTimeMillis()
             val state = currentState
+            val powerSaving = currentSettings.powerSavingModeEnabled
+            val inAfk = afkOverlayRoot != null
 
             if (state is MonitorSessionState.QuickSaved && nowElapsed - state.savedAtElapsedMs >= 3500L) {
                 MonitorSessionBus.clearSession()
                 return
             }
 
-            recomputeQueueAndRender(nowElapsed, nowWall, forceRoomListRefresh = false)
+            // Skip unnecessary orb/sub-orb redraws while pure-black AFK overlay hides the orb
+            if (!inAfk || afkPeekVisible) {
+                recomputeQueueAndRender(nowElapsed, nowWall, forceRoomListRefresh = false)
+            } else {
+                sortedQueue = QueueDisplayHelper.buildSortedItems(
+                    rooms = currentRooms,
+                    defaultLeadSeconds = currentSettings.defaultLeadSeconds,
+                    allPaused = currentSettings.allPaused,
+                    nowElapsed = nowElapsed,
+                    nowWall = nowWall,
+                )
+            }
 
-            // In-process millisecond-accurate backup trigger in case OEM AlarmManager batches/delays wakeup
-            if (!currentSettings.allPaused && (currentSettings.notificationEnabled || currentSettings.forceJumpEnabled)) {
+            // In-process millisecond-accurate backup trigger + exact next due delay calculation
+            var nextDueTriggerDelayMs: Long? = null
+            val hasSchedulableRooms = currentRooms.any { entry ->
+                entry.room.enabled &&
+                    !entry.room.linkExpired &&
+                    (entry.event?.status == EventStatus.SCHEDULED || entry.event?.status == EventStatus.RELAY_PENDING)
+            }
+            if (!currentSettings.allPaused &&
+                (currentSettings.notificationEnabled || currentSettings.forceJumpEnabled) &&
+                hasSchedulableRooms
+            ) {
                 val protectedUntil = JumpProtectionStore
                     .getActiveProtection(this@FloatingTriggerService, nowElapsed, nowWall)
                     ?.protectedUntilElapsedMs ?: 0L
-                val hasDue = GiftQueuePlanner.findDueItems(
+                val planned = GiftQueuePlanner.planQueue(
                     rooms = currentRooms,
                     settings = currentSettings,
                     nowElapsed = nowElapsed,
                     nowWall = nowWall,
-                    toleranceMs = 0L,
                     activeProtectedUntilElapsed = protectedUntil,
-                ).isNotEmpty()
+                )
+                val hasDue = planned.any { it.alarmAtElapsed <= nowElapsed }
                 if (hasDue) {
                     GiftAlarmReceiver.triggerDueAlarms(
                         context = this@FloatingTriggerService,
@@ -189,20 +235,43 @@ class FloatingTriggerService : Service() {
                         toleranceMs = 0L,
                     )
                 }
+                val nextFuture = planned.firstOrNull { it.alarmAtElapsed > nowElapsed }
+                nextDueTriggerDelayMs = when {
+                    hasDue -> FloatingTickerPolicy.MIN_EVENT_WAKE_MS
+                    nextFuture != null -> (nextFuture.alarmAtElapsed - nowElapsed + 40L).coerceAtLeast(40L)
+                    else -> null
+                }
             }
 
-            val hasTicking = sortedQueue.any {
+            val fastest = sortedQueue.firstOrNull {
                 it.rowState == QueueRowState.ACTIVE_SCHEDULED || it.rowState == QueueRowState.PAUSED
             }
-            val nextDelay = when {
-                state is MonitorSessionState.WaitingManualLink ||
-                    state is MonitorSessionState.Scanning ||
-                    state is MonitorSessionState.AutoFetchingLink ||
-                    state is MonitorSessionState.QuickSaved ||
-                    hasTicking -> 200L
-                roomListDialog != null || subOrbOverlayRoot != null -> 1000L
-                else -> -1L
+            var afkRemainingUntilLockMs: Long? = null
+            if (inAfk) {
+                afkRemainingUntilLockMs = evaluateAfkAutoLock(nowElapsed, nowWall)
+                if (afkPeekVisible) {
+                    updateAfkHudContent(nowElapsed, nowWall)
+                }
             }
+
+            val hasTransient = state is MonitorSessionState.WaitingManualLink ||
+                state is MonitorSessionState.Scanning ||
+                state is MonitorSessionState.AutoFetchingLink ||
+                state is MonitorSessionState.QuickSaved
+
+            val nextDelay = FloatingTickerPolicy.computeNextDelayMs(
+                powerSavingMode = powerSaving,
+                afkOverlayActive = inAfk,
+                afkPeekVisible = afkPeekVisible,
+                afkAutoLockPending = afkLockPending,
+                afkRemainingUntilLockMs = afkRemainingUntilLockMs,
+                isEdgeTucked = isEdgeTucked,
+                hasActiveCountdown = fastest != null,
+                fastestRemainingMs = fastest?.remainingMillis,
+                nextDueTriggerDelayMs = nextDueTriggerDelayMs,
+                hasTransientSession = hasTransient,
+                isRoomListOrSubOrbOpen = roomListDialog != null || subOrbOverlayRoot != null,
+            )
             if (nextDelay > 0L) {
                 handler.postDelayed(this, nextDelay)
             }
@@ -222,6 +291,7 @@ class FloatingTriggerService : Service() {
         currentRooms = repo.getRoomsSnapshot()
         orbSizePx = dp(ORB_SIZE_DP)
         lastAppliedDarkTheme = isDarkOverlay()
+        lastAppliedPowerSaving = currentSettings.powerSavingModeEnabled
 
         if (currentSettings.floatingTriggerEnabled) {
             buildAndAttachOrb()
@@ -258,9 +328,16 @@ class FloatingTriggerService : Service() {
                 val prevAutoHide = currentSettings.floatingOrbConfig.autoHideOption
                 currentSettings = settings
                 val darkNow = isDarkOverlay()
-                if (darkNow != lastAppliedDarkTheme) {
+                val powerSavingNow = settings.powerSavingModeEnabled
+                if (darkNow != lastAppliedDarkTheme || powerSavingNow != lastAppliedPowerSaving) {
                     lastAppliedDarkTheme = darkNow
+                    lastAppliedPowerSaving = powerSavingNow
                     applyOrbGlassTheme(darkNow)
+                    updateSpinAnimation(currentState)
+                    if (roomListDialog != null) {
+                        dismissRoomListGlassOverlay(scheduleHide = false)
+                        showRoomListGlassOverlay()
+                    }
                 }
                 if (settings.floatingOrbConfig.autoHideOption != prevAutoHide) {
                     scheduleAutoHide()
@@ -292,6 +369,9 @@ class FloatingTriggerService : Service() {
         when (intent?.action) {
             ACTION_OPEN_ROI_EDITOR -> {
                 handler.post { showRoiEditorOverlay() }
+            }
+            ACTION_REASSERT_AFK -> {
+                handler.post { scheduleAfkReassertBurst() }
             }
             ACTION_SHOW_ALERT_BANNER -> {
                 val title = intent.getStringExtra(EXTRA_ALERT_TITLE).orEmpty()
@@ -325,7 +405,8 @@ class FloatingTriggerService : Service() {
     }
 
     private fun isCrossWindowBlurAvailable(): Boolean =
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        !currentSettings.powerSavingModeEnabled &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             runCatching { windowManager?.isCrossWindowBlurEnabled == true }.getOrDefault(false)
 
     private fun canAutoTuck(): Boolean =
@@ -333,6 +414,7 @@ class FloatingTriggerService : Service() {
             subOrbOverlayRoot == null &&
             roomListDialog == null &&
             roiOverlayContainer == null &&
+            afkOverlayRoot == null &&
             currentState !is MonitorSessionState.Scanning &&
             currentState !is MonitorSessionState.AutoFetchingLink &&
             currentState !is MonitorSessionState.WaitingManualLink
@@ -377,6 +459,7 @@ class FloatingTriggerService : Service() {
             sessionState = currentState,
             fastestRemainingMs = fastest?.remainingMillis,
             nowElapsed = nowElapsed,
+            powerSavingMode = currentSettings.powerSavingModeEnabled,
         )
         val dialDisplay = if (fastest?.rowState == QueueRowState.PAUSED &&
             rawDisplay.hasActiveCountdown &&
@@ -401,7 +484,8 @@ class FloatingTriggerService : Service() {
     }
 
     private fun updateSpinAnimation(state: MonitorSessionState) {
-        val shouldSpin = state is MonitorSessionState.Scanning || state is MonitorSessionState.AutoFetchingLink
+        val shouldSpin = !currentSettings.powerSavingModeEnabled &&
+            (state is MonitorSessionState.Scanning || state is MonitorSessionState.AutoFetchingLink)
         if (shouldSpin) {
             if (spinAnimator?.isRunning != true) {
                 spinAnimator?.cancel()
@@ -452,9 +536,10 @@ class FloatingTriggerService : Service() {
             win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             win.setDimAmount(0f)
             win.setWindowAnimations(0)
-            win.setBackgroundDrawable(makeGlassWindowDrawable(isOval, cornerRadiusPx, isDarkOverlay(), isCrossWindowBlurAvailable()))
+            val blurActive = isCrossWindowBlurAvailable() && blurRadiusDp > 0
+            win.setBackgroundDrawable(makeGlassWindowDrawable(isOval, cornerRadiusPx, isDarkOverlay(), blurActive))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                win.setBackgroundBlurRadius(dp(blurRadiusDp))
+                win.setBackgroundBlurRadius(if (blurActive) dp(blurRadiusDp) else 0)
             }
             val attrs = win.attributes
             attrs.width = widthPx
@@ -512,15 +597,23 @@ class FloatingTriggerService : Service() {
     }
 
     private fun applyOrbGlassTheme(isDark: Boolean) {
+        val powerSaving = currentSettings.powerSavingModeEnabled
+        val blurActive = isCrossWindowBlurAvailable()
         orbView?.setDarkTheme(isDark)
-        orbDialog?.window?.setBackgroundDrawable(
-            makeGlassWindowDrawable(
-                isOval = true,
-                cornerRadiusPx = 0f,
-                isDark = isDark,
-                blurActive = isCrossWindowBlurAvailable(),
-            ),
-        )
+        orbView?.setPowerSavingMode(powerSaving)
+        orbDialog?.window?.let { win ->
+            win.setBackgroundDrawable(
+                makeGlassWindowDrawable(
+                    isOval = true,
+                    cornerRadiusPx = 0f,
+                    isDark = isDark,
+                    blurActive = blurActive,
+                ),
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                win.setBackgroundBlurRadius(if (blurActive) dp(10) else 0)
+            }
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -528,6 +621,7 @@ class FloatingTriggerService : Service() {
         val dm = resources.displayMetrics
         val view = OrbDialView(this).apply {
             setDarkTheme(isDarkOverlay())
+            setPowerSavingMode(currentSettings.powerSavingModeEnabled)
         }
         orbX = dm.widthPixels - orbSizePx - dp(EDGE_MARGIN_DP)
         orbY = (dm.heightPixels * 0.42f).toInt()
@@ -696,16 +790,22 @@ class FloatingTriggerService : Service() {
             decor.visibility = View.VISIBLE
             if (wasHidden && view != null) {
                 view.animate().cancel()
-                view.alpha = 0f
-                view.scaleX = 0.84f
-                view.scaleY = 0.84f
-                view.animate()
-                    .alpha(1f)
-                    .scaleX(1f)
-                    .scaleY(1f)
-                    .setDuration(190L)
-                    .setInterpolator(smoothOutInterpolator)
-                    .start()
+                if (currentSettings.powerSavingModeEnabled) {
+                    view.alpha = 1f
+                    view.scaleX = 1f
+                    view.scaleY = 1f
+                } else {
+                    view.alpha = 0f
+                    view.scaleX = 0.84f
+                    view.scaleY = 0.84f
+                    view.animate()
+                        .alpha(1f)
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(190L)
+                        .setInterpolator(smoothOutInterpolator)
+                        .start()
+                }
             }
         } else {
             view?.animate()?.cancel()
@@ -722,9 +822,10 @@ class FloatingTriggerService : Service() {
     private fun wakeOrbFromEdge(animate: Boolean) {
         val dm = resources.displayMetrics
         val targetX = dockedAwakeX(dm.widthPixels)
+        val wasTucked = isEdgeTucked
         isEdgeTucked = false
         edgeAnimator?.cancel()
-        if (animate) {
+        if (animate && !currentSettings.powerSavingModeEnabled) {
             animateOrbX(targetX = targetX, targetAlpha = 1f, targetScale = 1f, durationMs = 230L)
         } else {
             orbX = targetX
@@ -732,14 +833,16 @@ class FloatingTriggerService : Service() {
             orbView?.scaleY = 1f
             updateOrbWindow(x = orbX, y = orbY, alpha = 1f)
         }
+        if (wasTucked) restartTicker()
     }
 
     private fun tuckOrbToEdge(animate: Boolean) {
         val dm = resources.displayMetrics
         val targetX = dockedTuckedX(dm.widthPixels)
+        val wasTucked = isEdgeTucked
         isEdgeTucked = true
         edgeAnimator?.cancel()
-        if (animate) {
+        if (animate && !currentSettings.powerSavingModeEnabled) {
             animateOrbX(targetX = targetX, targetAlpha = 0.65f, targetScale = 0.93f, durationMs = 290L)
         } else {
             orbX = targetX
@@ -747,6 +850,7 @@ class FloatingTriggerService : Service() {
             orbView?.scaleY = 0.93f
             updateOrbWindow(x = orbX, y = orbY, alpha = 0.65f)
         }
+        if (!wasTucked) restartTicker()
     }
 
     private fun animateOrbX(
@@ -1005,7 +1109,7 @@ class FloatingTriggerService : Service() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun showSubOrbMenu() {
-        if (roiOverlayContainer != null) return
+        if (roiOverlayContainer != null || afkOverlayRoot != null) return
         if (subOrbOverlayRoot != null) {
             if (!wheelOpened) {
                 finishDismissSubOrbMenuImmediately(scheduleHide = false)
@@ -1028,7 +1132,7 @@ class FloatingTriggerService : Service() {
         val exactOrbY = if (orbLoc[1] > 0) orbLoc[1] else orbY
         val anchorCx = awakeX + orbSizePx / 2f
         val anchorCy = exactOrbY + orbSizePx / 2f
-        val clampedCenterY = anchorCy.coerceIn(dp(118).toFloat(), (dm.heightPixels - dp(128)).toFloat())
+        val clampedCenterY = anchorCy.coerceIn(dp(152).toFloat(), (dm.heightPixels - dp(162)).toFloat())
 
         wheelAnchorCx = anchorCx
         wheelAnchorCy = clampedCenterY
@@ -1039,7 +1143,7 @@ class FloatingTriggerService : Service() {
         wheelOrbMorphVel = 0f
 
         // 1) Single lightweight transparent overlay (ZERO full-screen blur, ZERO per-frame WM IPC!)
-        // Tapping outside the 3 sub-orbs — including directly over the main orb's × — dismisses cleanly.
+        // Tapping outside the 5 sub-orbs — including directly over the main orb's × — dismisses cleanly.
         val overlayRoot = FrameLayout(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             clipChildren = false
@@ -1059,10 +1163,13 @@ class FloatingTriggerService : Service() {
             }
         }
 
-        // 2) Add the 3 soft-glass sub-orbs into overlayRoot at their final resting (targetX, targetY)
-        val captureOrb = SubOrbView(this, SubOrbKind.CAPTURE, isDark)
-        val fastestOrb = SubOrbView(this, SubOrbKind.FASTEST, isDark)
-        val roiOrb = SubOrbView(this, SubOrbKind.ROI, isDark)
+        // 2) Add 5 uniform-size (56dp) sub-orbs along a smooth single semicircle arc
+        val flatPowerSaving = currentSettings.powerSavingModeEnabled
+        val afkOrb = SubOrbView(this, SubOrbKind.AFK, isDark, flatPowerSaving)
+        val captureOrb = SubOrbView(this, SubOrbKind.CAPTURE, isDark, flatPowerSaving)
+        val fastestOrb = SubOrbView(this, SubOrbKind.FASTEST, isDark, flatPowerSaving)
+        val roiOrb = SubOrbView(this, SubOrbKind.ROI, isDark, flatPowerSaving)
+        val closeOrb = SubOrbView(this, SubOrbKind.CLOSE, isDark, flatPowerSaving)
         subOrbCaptureView = captureOrb
         subOrbMiddleView = fastestOrb
         updateSubOrbContent(
@@ -1072,10 +1179,13 @@ class FloatingTriggerService : Service() {
         )
 
         val targetRadiusPx = dp(WHEEL_TARGET_RADIUS_DP).toFloat()
+        val uniformSizePx = dp(SUB_ORB_SIZE_DP)
         val entries = listOf(
-            Triple(captureOrb, dp(56), -52.0),
-            Triple(fastestOrb, dp(62), 0.0),
-            Triple(roiOrb, dp(56), 52.0),
+            Triple(afkOrb, uniformSizePx, -78.0),
+            Triple(captureOrb, uniformSizePx, -39.0),
+            Triple(fastestOrb, uniformSizePx, 0.0),
+            Triple(roiOrb, uniformSizePx, 39.0),
+            Triple(closeOrb, uniformSizePx, 78.0),
         )
         subOrbMotionStates.clear()
         entries.forEachIndexed { index, (view, sizePx, angleDeg) ->
@@ -1104,6 +1214,12 @@ class FloatingTriggerService : Service() {
                 elapsedSec = 0f,
                 delaySec = index * WHEEL_OPEN_GAP_SEC,
             )
+        }
+
+        afkOrb.setOnClickListener {
+            if (!wheelOpened) return@setOnClickListener
+            dismissSubOrbMenu(scheduleHide = false, animate = false)
+            showAfkBlackScreenOverlay()
         }
 
         captureOrb.setOnClickListener {
@@ -1154,10 +1270,28 @@ class FloatingTriggerService : Service() {
             showRoiEditorOverlay()
         }
 
-        applySubOrbWheelFrame()
-        subOrbOverlayRoot = overlayRoot
-        runCatching { wm.addView(overlayRoot, overlayParams) }
-        startSubOrbWheelLoop()
+        closeOrb.setOnClickListener {
+            if (!wheelOpened) return@setOnClickListener
+            dismissSubOrbMenu(scheduleHide = false, animate = false)
+            closeFloatingOrbPermanently()
+        }
+
+        if (flatPowerSaving) {
+            wheelOrbMorphPos = 1f
+            for (st in subOrbMotionStates) {
+                st.position = 1f
+                st.opacity = 1f
+                st.view.setLayerType(View.LAYER_TYPE_NONE, null)
+            }
+            applySubOrbWheelFrame()
+            subOrbOverlayRoot = overlayRoot
+            runCatching { wm.addView(overlayRoot, overlayParams) }
+        } else {
+            applySubOrbWheelFrame()
+            subOrbOverlayRoot = overlayRoot
+            runCatching { wm.addView(overlayRoot, overlayParams) }
+            startSubOrbWheelLoop()
+        }
         restartTicker()
     }
 
@@ -1342,7 +1476,7 @@ class FloatingTriggerService : Service() {
 
     private fun dismissSubOrbMenu(scheduleHide: Boolean, animate: Boolean = false) {
         (subOrbMiddleView?.tag as? Runnable)?.let { handler.removeCallbacks(it) }
-        if (animate && subOrbMotionStates.isNotEmpty() && wheelOpened) {
+        if (animate && !currentSettings.powerSavingModeEnabled && subOrbMotionStates.isNotEmpty() && wheelOpened) {
             wheelOpened = false
             wheelClosingScheduleHide = scheduleHide
             for (st in subOrbMotionStates) {
@@ -1371,7 +1505,7 @@ class FloatingTriggerService : Service() {
         subOrbOverlayRoot = null
         subOrbMiddleView = null
         subOrbCaptureView = null
-        if (roiOverlayContainer == null && roomListDialog == null) {
+        if (roiOverlayContainer == null && roomListDialog == null && afkOverlayRoot == null) {
             setOrbVisible(true)
         }
         if (scheduleHide) {
@@ -1424,7 +1558,7 @@ class FloatingTriggerService : Service() {
         val mutedTextColor = if (isDark) Color.parseColor("#CBD5E1") else Color.parseColor("#556070")
         val badgeBgColor = if (isDark) Color.parseColor("#24FFFFFF") else Color.parseColor("#140F172A")
 
-        val card = SoftGlassCardLayout(this, isDark, dp(24).toFloat()).apply {
+        val card = SoftGlassCardLayout(this, isDark, dp(24).toFloat(), currentSettings.powerSavingModeEnabled).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(16))
         }
@@ -1528,12 +1662,17 @@ class FloatingTriggerService : Service() {
         updateRoomListInPlace()
         lastRoomListTickMs = SystemClock.elapsedRealtime()
 
-        card.alpha = 0f
-        card.scaleX = 0.94f
-        card.scaleY = 0.94f
-        setOrbVisible(false)
-        runCatching { dlg.show() }
-        card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(180L).setInterpolator(DecelerateInterpolator()).start()
+        if (currentSettings.powerSavingModeEnabled) {
+            setOrbVisible(false)
+            runCatching { dlg.show() }
+        } else {
+            card.alpha = 0f
+            card.scaleX = 0.94f
+            card.scaleY = 0.94f
+            setOrbVisible(false)
+            runCatching { dlg.show() }
+            card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(180L).setInterpolator(DecelerateInterpolator()).start()
+        }
         restartTicker()
     }
 
@@ -1685,7 +1824,7 @@ class FloatingTriggerService : Service() {
                 leftCol.addView(topLine)
                 leftCol.addView(barTrack)
 
-                val jumpBtn = LiquidGlassSphereView(this, isDark).apply {
+                val jumpBtn = LiquidGlassSphereView(this, isDark, currentSettings.powerSavingModeEnabled).apply {
                     layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
                     setExpiredStyle(item.rowState == QueueRowState.LINK_EXPIRED)
                     setOnClickListener {
@@ -1765,7 +1904,7 @@ class FloatingTriggerService : Service() {
         roomListCountView = null
         lastRenderedRoomIds = emptyList()
         roomRowHolders.clear()
-        if (roiOverlayContainer == null && subOrbOverlayRoot == null) {
+        if (roiOverlayContainer == null && subOrbOverlayRoot == null && afkOverlayRoot == null) {
             setOrbVisible(true)
         }
         if (scheduleHide) {
@@ -1918,6 +2057,393 @@ class FloatingTriggerService : Service() {
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
 
     // -------------------------------------------------------------------------
+    // Close Floating Orb & Anti-Burn-In OLED Pure Black AFK Overlay
+    // -------------------------------------------------------------------------
+    private fun closeFloatingOrbPermanently() {
+        dismissAfkOverlay(restoreOrb = false)
+        dismissRoomListGlassOverlay(scheduleHide = false)
+        dismissAlertBanner(DismissMode.IMMEDIATE, showNext = false)
+        GiftBagRepository.getInstance(this).updateSettings {
+            it.copy(floatingTriggerEnabled = false)
+        }
+        Toast.makeText(this, "已关闭悬浮球", Toast.LENGTH_SHORT).show()
+        stopSelf()
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showAfkBlackScreenOverlay() {
+        if (afkOverlayRoot != null || !Settings.canDrawOverlays(this)) return
+        dismissSubOrbMenu(scheduleHide = false, animate = false)
+        dismissRoomListGlassOverlay(scheduleHide = false)
+        dismissAlertBanner(DismissMode.IMMEDIATE, showNext = false)
+        cancelAutoHide()
+
+        val wm = windowManager ?: return
+        setOrbVisible(false)
+
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val nowWall = System.currentTimeMillis()
+        val initEval = AfkAutoLockPolicy.evaluate(
+            wasArmed = false,
+            previousLatestDrawElapsed = 0L,
+            rooms = currentRooms,
+            nowElapsed = nowElapsed,
+            nowWall = nowWall,
+        )
+        afkAutoLockArmed = initEval.armed
+        afkLatestDrawElapsedMs = if (initEval.latestFinishElapsedMs > AfkAutoLockPolicy.POST_DRAW_LOCK_BUFFER_MS) {
+            initEval.latestFinishElapsedMs - AfkAutoLockPolicy.POST_DRAW_LOCK_BUFFER_MS
+        } else {
+            0L
+        }
+        afkPeekVisible = false
+        afkPeekIndex = 0
+
+        val clockTv = TextView(this).apply {
+            setTextColor(Color.parseColor("#88FFFFFF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 42f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
+            gravity = Gravity.CENTER
+        }
+        val statusTv = TextView(this).apply {
+            setTextColor(Color.parseColor("#75CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(24), dp(8), dp(24), 0)
+        }
+        val subStatusTv = TextView(this).apply {
+            setTextColor(Color.parseColor("#5594A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(4), dp(24), 0)
+        }
+        val hudContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            alpha = 0f
+            addView(clockTv)
+            addView(statusTv)
+            addView(subStatusTv)
+        }
+
+        val unlockHintTv = TextView(this).apply {
+            text = "▲  向上滑动解锁"
+            setTextColor(Color.parseColor("#66E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            gravity = Gravity.CENTER
+            alpha = 0f
+        }
+
+        val root = object : FrameLayout(this) {
+            override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+                // Swallow Back/Menu keys while in AFK mode so stray presses never hit Douyin underneath
+                return if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK) true else super.dispatchKeyEvent(event)
+            }
+
+            override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                super.onWindowFocusChanged(hasWindowFocus)
+                if (hasWindowFocus && afkOverlayRoot === this) {
+                    applyAfkSystemBarHide()
+                }
+            }
+        }.apply {
+            setBackgroundColor(Color.BLACK)
+            keepScreenOn = true
+            isFocusableInTouchMode = true
+        }
+        root.addView(
+            hudContainer,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER,
+            ),
+        )
+        root.addView(
+            unlockHintTv,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            ).apply {
+                bottomMargin = dp(64)
+            },
+        )
+
+        val unlockThresholdPx = dp(96).toFloat()
+        val tapSlopPx = dp(18).toFloat()
+        var downX = 0f
+        var downY = 0f
+        var draggingUp = false
+
+        root.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    draggingUp = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = downY - event.rawY
+                    val dx = abs(event.rawX - downX)
+                    if (!draggingUp && dy > tapSlopPx && dy > dx * 1.15f) {
+                        draggingUp = true
+                        handler.removeCallbacks(afkFadeOutRunnable)
+                        afkPeekVisible = true
+                        updateAfkHudContent(SystemClock.elapsedRealtime(), System.currentTimeMillis())
+                        hudContainer.animate().cancel()
+                        unlockHintTv.animate().cancel()
+                        hudContainer.alpha = 0.52f
+                        unlockHintTv.alpha = 0.72f
+                    }
+                    if (draggingUp) {
+                        val lift = (dy * 0.28f).coerceIn(0f, dp(48).toFloat())
+                        unlockHintTv.translationY = -lift
+                        val ready = dy >= unlockThresholdPx
+                        unlockHintTv.text = if (ready) "▲  松开解锁" else "▲  向上滑动解锁"
+                        unlockHintTv.alpha = if (ready) 0.95f else 0.65f
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val dy = downY - event.rawY
+                    val dx = abs(event.rawX - downX)
+                    if (draggingUp && dy >= unlockThresholdPx && dy > dx * 1.15f) {
+                        view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        dismissAfkOverlay(restoreOrb = true)
+                    } else if (!draggingUp && abs(dy) <= tapSlopPx && dx <= tapSlopPx) {
+                        peekAfkHud(durationMs = AFK_PEEK_DURATION_MS)
+                    } else {
+                        unlockHintTv.animate().translationY(0f).setDuration(140L).start()
+                        unlockHintTv.text = "▲  向上滑动解锁"
+                        scheduleAfkHudFadeOut(AFK_PEEK_DURATION_MS)
+                    }
+                    draggingUp = false
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    draggingUp = false
+                    unlockHintTv.translationY = 0f
+                    unlockHintTv.text = "▲  向上滑动解锁"
+                    scheduleAfkHudFadeOut(1200L)
+                    true
+                }
+                else -> true
+            }
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_FULLSCREEN or
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+            PixelFormat.OPAQUE,
+        ).apply {
+            screenBrightness = 0.001f
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fitInsetsTypes = 0
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        }
+
+        root.keepScreenOn = true
+        afkOverlayRoot = root
+        afkOverlayParams = params
+        afkLockPending = false
+        afkHudContainer = hudContainer
+        afkClockTv = clockTv
+        afkStatusTv = statusTv
+        afkSubStatusTv = subStatusTv
+        afkUnlockHintTv = unlockHintTv
+        isAfkActive = true
+
+        runCatching { wm.addView(root, params) }
+        root.post { applyAfkSystemBarHide() }
+        peekAfkHud(durationMs = AFK_INITIAL_HINT_DURATION_MS)
+        restartTicker()
+    }
+
+    private fun applyAfkSystemBarHide() {
+        val root = afkOverlayRoot ?: return
+        val params = afkOverlayParams
+        if (params != null) {
+            params.screenBrightness = 0.001f
+            if (!afkLockPending) {
+                root.keepScreenOn = true
+                params.flags = params.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+            }
+            runCatching { windowManager?.updateViewLayout(root, params) }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                root.windowInsetsController?.apply {
+                    hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                    systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            }
+        }
+    }
+
+    private fun scheduleAfkReassertBurst() {
+        if (afkOverlayRoot == null) return
+        handler.removeCallbacks(afkReassertRunnable)
+        applyAfkSystemBarHide()
+        handler.postDelayed(afkReassertRunnable, 180L)
+        handler.postDelayed(afkReassertRunnable, 550L)
+    }
+
+    private fun peekAfkHud(durationMs: Long) {
+        val hud = afkHudContainer ?: return
+        val hint = afkUnlockHintTv ?: return
+        afkPeekVisible = true
+
+        // Gently shift peek position each time so even repeated taps never illuminate the same pixels
+        val offsets = arrayOf(
+            0 to -48,
+            -26 to 18,
+            26 to -20,
+            -20 to -72,
+            22 to 36,
+        )
+        val (oxDp, oyDp) = offsets[afkPeekIndex % offsets.size]
+        afkPeekIndex += 1
+        hud.translationX = dp(oxDp).toFloat()
+        hud.translationY = dp(oyDp).toFloat()
+        hint.translationY = 0f
+        hint.text = "▲  向上滑动解锁"
+
+        updateAfkHudContent(SystemClock.elapsedRealtime(), System.currentTimeMillis())
+
+        hud.animate().cancel()
+        hint.animate().cancel()
+        if (currentSettings.powerSavingModeEnabled) {
+            hud.alpha = 0.62f
+            hint.alpha = 0.60f
+        } else {
+            hud.animate().alpha(0.62f).setDuration(180L).start()
+            hint.animate().alpha(0.60f).setDuration(180L).start()
+        }
+        scheduleAfkHudFadeOut(durationMs)
+        restartTicker()
+    }
+
+    private fun scheduleAfkHudFadeOut(delayMs: Long) {
+        handler.removeCallbacks(afkFadeOutRunnable)
+        handler.postDelayed(afkFadeOutRunnable, delayMs)
+    }
+
+    private fun fadeAfkHudOut() {
+        val wasPeeking = afkPeekVisible
+        afkPeekVisible = false
+        if (currentSettings.powerSavingModeEnabled) {
+            afkHudContainer?.animate()?.cancel()
+            afkUnlockHintTv?.animate()?.cancel()
+            afkHudContainer?.alpha = 0f
+            afkUnlockHintTv?.alpha = 0f
+        } else {
+            afkHudContainer?.animate()?.alpha(0f)?.setDuration(360L)?.start()
+            afkUnlockHintTv?.animate()?.alpha(0f)?.setDuration(360L)?.start()
+        }
+        if (wasPeeking) restartTicker()
+    }
+
+    private fun updateAfkHudContent(nowElapsed: Long, nowWall: Long) {
+        afkClockTv?.text = afkClockFormat.format(Date(nowWall))
+        val fastest = sortedQueue.firstOrNull { QueueDisplayHelper.isActiveCountdown(it.rowState) }
+        if (fastest != null) {
+            val sec = ((fastest.remainingMillis + 999L) / 1000L).toInt().coerceAtLeast(0)
+            afkStatusTv?.text = "${formatSecondsMMSS(sec)} · ${fastest.entry.room.name}"
+        } else if (afkAutoLockArmed) {
+            val eval = AfkAutoLockPolicy.evaluate(
+                wasArmed = afkAutoLockArmed,
+                previousLatestDrawElapsed = afkLatestDrawElapsedMs,
+                rooms = currentRooms,
+                nowElapsed = nowElapsed,
+                nowWall = nowWall,
+            )
+            val secLeft = ((eval.remainingUntilLockMs + 999L) / 1000L).toInt().coerceAtLeast(0)
+            afkStatusTv?.text = if (secLeft > 0) "开奖结算中 · ${secLeft}s 后自动锁屏" else "全部福袋已结束，即将锁屏"
+        } else {
+            afkStatusTv?.text = "防烧屏纯黑挂机中 · 轻点预览"
+        }
+        afkSubStatusTv?.text = if (afkAutoLockArmed) {
+            "支持黑屏自动跳转 · 全部结束后 6 秒自动锁屏"
+        } else {
+            "支持黑屏静默运行 · 3 秒后回归纯黑"
+        }
+    }
+
+    private fun evaluateAfkAutoLock(nowElapsed: Long, nowWall: Long): Long? {
+        if (afkOverlayRoot == null || afkLockPending) return null
+        val eval = AfkAutoLockPolicy.evaluate(
+            wasArmed = afkAutoLockArmed,
+            previousLatestDrawElapsed = afkLatestDrawElapsedMs,
+            rooms = currentRooms,
+            nowElapsed = nowElapsed,
+            nowWall = nowWall,
+        )
+        afkAutoLockArmed = eval.armed
+        if (eval.latestFinishElapsedMs > AfkAutoLockPolicy.POST_DRAW_LOCK_BUFFER_MS) {
+            afkLatestDrawElapsedMs = eval.latestFinishElapsedMs - AfkAutoLockPolicy.POST_DRAW_LOCK_BUFFER_MS
+        }
+        if (eval.shouldLockNow) {
+            afkLockPending = true
+            fadeAfkHudOut()
+            // Lock screen FIRST while pure-black overlay is still covering Douyin -> ZERO bright flash!
+            val locked = GiftAccessibilityService.instance?.lockScreenNow() == true
+            if (locked) {
+                handler.removeCallbacks(afkPostLockDismissRunnable)
+                handler.postDelayed(afkPostLockDismissRunnable, 450L)
+            } else {
+                // Fallback without Accessibility: release KEEP_SCREEN_ON while staying black until system sleep
+                val root = afkOverlayRoot
+                val params = afkOverlayParams
+                if (root != null && params != null) {
+                    root.keepScreenOn = false
+                    params.flags = params.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
+                    runCatching { windowManager?.updateViewLayout(root, params) }
+                }
+            }
+            return null
+        }
+        return if (eval.armed && eval.remainingUntilLockMs > 0L) eval.remainingUntilLockMs else null
+    }
+
+    private fun dismissAfkOverlay(restoreOrb: Boolean) {
+        handler.removeCallbacks(afkFadeOutRunnable)
+        handler.removeCallbacks(afkReassertRunnable)
+        handler.removeCallbacks(afkPostLockDismissRunnable)
+        afkPeekVisible = false
+        afkAutoLockArmed = false
+        afkLatestDrawElapsedMs = 0L
+        afkLockPending = false
+        isAfkActive = false
+        afkHudContainer?.animate()?.cancel()
+        afkUnlockHintTv?.animate()?.cancel()
+        afkOverlayRoot?.let { view ->
+            runCatching { windowManager?.removeView(view) }
+        }
+        afkOverlayRoot = null
+        afkOverlayParams = null
+        afkHudContainer = null
+        afkClockTv = null
+        afkStatusTv = null
+        afkSubStatusTv = null
+        afkUnlockHintTv = null
+        if (restoreOrb && currentSettings.floatingTriggerEnabled && roiOverlayContainer == null) {
+            setOrbVisible(true)
+            wakeOrbFromEdge(animate = false)
+            scheduleAutoHide()
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Leibox-Inspired Liquid-Glass Top Alert Toast Banner
     // - Elastic underdamped spring arrival (omega=16, zeta=0.6, from=0.82 -> 1.0)
     // - Signature "swell & evaporate" exit (scale 1.0 -> 1.035, alpha 1 -> 0)
@@ -1927,6 +2453,8 @@ class FloatingTriggerService : Service() {
     private enum class DismissMode { IMMEDIATE, EVAPORATE, SWIPE_UP, SWIPE_LEFT, SWIPE_RIGHT }
 
     private fun enqueueAlertBanner(item: AlertToastItem) {
+        // Keep OLED AFK screen 100% pure black; Douyin switches rooms silently underneath
+        if (afkOverlayRoot != null) return
         val active = currentAlertItem
         if (active != null && alertBannerDialog != null) {
             // Newest alert takes front; previous active waits right behind in stack
@@ -1954,7 +2482,7 @@ class FloatingTriggerService : Service() {
         val queueBadgeBg = if (isDark) Color.parseColor("#320A6CFF") else Color.parseColor("#180A6CFF")
         val queueBadgeFg = if (isDark) Color.parseColor("#7CC0FF") else Color.parseColor("#0A58F0")
 
-        val card = SoftGlassCardLayout(this, isDark, dp(22).toFloat()).apply {
+        val card = SoftGlassCardLayout(this, isDark, dp(22).toFloat(), currentSettings.powerSavingModeEnabled).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(12), dp(12), dp(12))
@@ -2028,7 +2556,7 @@ class FloatingTriggerService : Service() {
         card.addView(textCol)
 
         if (!item.jumpUrl.isNullOrBlank()) {
-            val jumpSphere = LiquidGlassSphereView(this, isDark).apply {
+            val jumpSphere = LiquidGlassSphereView(this, isDark, currentSettings.powerSavingModeEnabled).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
                     marginEnd = dp(8)
                 }
@@ -2168,46 +2696,51 @@ class FloatingTriggerService : Service() {
 
         alertBannerDialog = dlg
         alertBannerCard = card
-        card.scaleX = 0.82f
-        card.scaleY = 0.82f
-        dlg.window?.let { win ->
-            val attrs = win.attributes
-            attrs.alpha = 0f
-            attrs.y = baseY - dp(22)
-            win.attributes = attrs
-        }
-        runCatching { dlg.show() }
-        triggerAlertHapticPulse()
-
-        // Leibox ARRIVE analytical underdamped spring: omega=16 rad/s, zeta=0.6
-        val omega = 16.0
-        val zeta = 0.60
-        val wd = omega * sqrt(1.0 - zeta * zeta)
-        val totalSec = 0.56
-        alertBannerAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = (totalSec * 1000.0).toLong()
-            interpolator = LinearInterpolator()
-            addUpdateListener { anim ->
-                val frac = anim.animatedValue as Float
-                val t = frac * totalSec
-                val springVal = if (frac >= 0.999f) {
-                    1f
-                } else {
-                    (1.0 - exp(-zeta * omega * t) * (cos(wd * t) + (zeta * omega / wd) * sin(wd * t))).toFloat()
-                }
-                val s = (0.82f + 0.18f * springVal).coerceIn(0.8f, 1.07f)
-                card.scaleX = s
-                card.scaleY = s
-                val alphaVal = (t / 0.19).toFloat().coerceIn(0f, 1f)
-                val easedAlpha = alphaVal * alphaVal * (3f - 2f * alphaVal)
-                dlg.window?.let { win ->
-                    val a = win.attributes
-                    a.y = (baseY - dp(22) * (1f - springVal.coerceIn(0f, 1.06f))).roundToInt()
-                    a.alpha = easedAlpha
-                    runCatching { win.attributes = a }
-                }
+        if (currentSettings.powerSavingModeEnabled) {
+            runCatching { dlg.show() }
+            triggerAlertHapticPulse()
+        } else {
+            card.scaleX = 0.82f
+            card.scaleY = 0.82f
+            dlg.window?.let { win ->
+                val attrs = win.attributes
+                attrs.alpha = 0f
+                attrs.y = baseY - dp(22)
+                win.attributes = attrs
             }
-            start()
+            runCatching { dlg.show() }
+            triggerAlertHapticPulse()
+
+            // Leibox ARRIVE analytical underdamped spring: omega=16 rad/s, zeta=0.6
+            val omega = 16.0
+            val zeta = 0.60
+            val wd = omega * sqrt(1.0 - zeta * zeta)
+            val totalSec = 0.56
+            alertBannerAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = (totalSec * 1000.0).toLong()
+                interpolator = LinearInterpolator()
+                addUpdateListener { anim ->
+                    val frac = anim.animatedValue as Float
+                    val t = frac * totalSec
+                    val springVal = if (frac >= 0.999f) {
+                        1f
+                    } else {
+                        (1.0 - exp(-zeta * omega * t) * (cos(wd * t) + (zeta * omega / wd) * sin(wd * t))).toFloat()
+                    }
+                    val s = (0.82f + 0.18f * springVal).coerceIn(0.8f, 1.07f)
+                    card.scaleX = s
+                    card.scaleY = s
+                    val alphaVal = (t / 0.19).toFloat().coerceIn(0f, 1f)
+                    val easedAlpha = alphaVal * alphaVal * (3f - 2f * alphaVal)
+                    dlg.window?.let { win ->
+                        val a = win.attributes
+                        a.y = (baseY - dp(22) * (1f - springVal.coerceIn(0f, 1.06f))).roundToInt()
+                        a.alpha = easedAlpha
+                        runCatching { win.attributes = a }
+                    }
+                }
+                start()
+            }
         }
 
         handler.removeCallbacks(alertBannerAutoDismiss)
@@ -2249,7 +2782,7 @@ class FloatingTriggerService : Service() {
         }
 
         val win = dlg.window
-        if (mode == DismissMode.IMMEDIATE || card == null || win == null) {
+        if (mode == DismissMode.IMMEDIATE || currentSettings.powerSavingModeEnabled || card == null || win == null) {
             finish()
             return
         }
@@ -2321,6 +2854,7 @@ class FloatingTriggerService : Service() {
         pendingAlertQueue.clear()
         serviceScope.cancel()
         hideGesturePreview()
+        dismissAfkOverlay(restoreOrb = false)
         dismissAlertBanner(DismissMode.IMMEDIATE, showNext = false)
         dismissSubOrbMenu(scheduleHide = false)
         dismissRoomListGlassOverlay(scheduleHide = false)
@@ -2415,6 +2949,7 @@ class FloatingTriggerService : Service() {
         context: Context,
         private val isDark: Boolean,
         private val cornerRadiusPx: Float,
+        private val flatPowerSaving: Boolean = false,
     ) : LinearLayout(context) {
         private val density = resources.displayMetrics.density
         private val rect = RectF()
@@ -2425,7 +2960,7 @@ class FloatingTriggerService : Service() {
         }
         private val hairlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 0.55f * density
+            strokeWidth = 0.75f * density
             color = if (isDark) Color.parseColor("#2AFFFFFF") else Color.parseColor("#1C0F172A")
         }
 
@@ -2435,7 +2970,7 @@ class FloatingTriggerService : Service() {
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
-            if (w <= 0 || h <= 0) return
+            if (flatPowerSaving || w <= 0 || h <= 0) return
             domePaint.shader = LinearGradient(
                 0f,
                 0f,
@@ -2473,11 +3008,13 @@ class FloatingTriggerService : Service() {
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
-            rect.set(0f, 0f, w, h)
-            canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, domePaint)
-            val inset = specularRimPaint.strokeWidth * 0.5f
-            rect.set(inset, inset, w - inset, h - inset)
-            canvas.drawRoundRect(rect, cornerRadiusPx - inset, cornerRadiusPx - inset, specularRimPaint)
+            if (!flatPowerSaving) {
+                rect.set(0f, 0f, w, h)
+                canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, domePaint)
+                val inset = specularRimPaint.strokeWidth * 0.5f
+                rect.set(inset, inset, w - inset, h - inset)
+                canvas.drawRoundRect(rect, cornerRadiusPx - inset, cornerRadiusPx - inset, specularRimPaint)
+            }
             val hInset = hairlinePaint.strokeWidth * 0.5f
             rect.set(hInset, hInset, w - hInset, h - hInset)
             canvas.drawRoundRect(rect, cornerRadiusPx - hInset, cornerRadiusPx - hInset, hairlinePaint)
@@ -2593,8 +3130,9 @@ class FloatingTriggerService : Service() {
     private class LiquidGlassSphereView(
         context: Context,
         private val isDark: Boolean,
+        private val flatPowerSaving: Boolean = false,
     ) : View(context) {
-        private val runtimeShader: RuntimeShader? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        private val runtimeShader: RuntimeShader? = if (!flatPowerSaving && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             RuntimeShader(LiquidGlassSphereShader.SOURCE)
         } else {
             null
@@ -2631,6 +3169,7 @@ class FloatingTriggerService : Service() {
 
         override fun setPressed(pressed: Boolean) {
             super.setPressed(pressed)
+            if (flatPowerSaving) return
             pressAmount = if (pressed) 1f else 0f
             animate()
                 .scaleX(if (pressed) 0.90f else 1f)
@@ -2646,6 +3185,11 @@ class FloatingTriggerService : Service() {
         }
 
         private fun rebuildFallbackShaders(w: Int, h: Int) {
+            if (flatPowerSaving) {
+                fillPaint.shader = null
+                fillPaint.color = if (expiredStyle) Color.parseColor("#F0960A") else Color.parseColor("#0A6CFF")
+                return
+            }
             if (runtimeShader == null && w > 0 && h > 0) {
                 val cx = w * 0.5f
                 val cy = h * 0.5f
@@ -2695,7 +3239,11 @@ class FloatingTriggerService : Service() {
             val r = min(cx, cy)
             if (r <= 0f) return
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && runtimeShader != null) {
+            if (flatPowerSaving) {
+                fillPaint.shader = null
+                fillPaint.color = if (expiredStyle) Color.parseColor("#F0960A") else Color.parseColor("#0A6CFF")
+                canvas.drawCircle(cx, cy, r, fillPaint)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && runtimeShader != null) {
                 runtimeShader.setFloatUniform("uSize", w, h)
                 runtimeShader.setFloatUniform("uRadiusPx", r)
                 if (expiredStyle) {
@@ -2752,9 +3300,14 @@ class FloatingTriggerService : Service() {
         private var display = OrbDialDisplay("", 0f, OrbTone.IDLE, false)
         private var indeterminateAngle: Float? = null
         private var isDark = false
+        private var powerSaving = false
         private var closeMorph: Float = 0f
 
         private val softGlass = SoftGlassCircleOverlay(resources.displayMetrics.density, false)
+        private val flatBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dpF(1.0f)
+        }
         private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = dpF(3.0f)
@@ -2787,6 +3340,14 @@ class FloatingTriggerService : Service() {
             invalidate()
         }
 
+        fun setPowerSavingMode(enabled: Boolean) {
+            if (powerSaving != enabled) {
+                powerSaving = enabled
+                updateShaders(width, height)
+                invalidate()
+            }
+        }
+
         fun updateDisplay(newDisplay: OrbDialDisplay) {
             if (display != newDisplay) {
                 display = newDisplay
@@ -2815,7 +3376,10 @@ class FloatingTriggerService : Service() {
 
         private fun updateShaders(w: Int, h: Int) {
             if (w <= 0 || h <= 0) return
-            softGlass.setDark(isDark, w, h)
+            if (!powerSaving) {
+                softGlass.setDark(isDark, w, h)
+            }
+            flatBorderPaint.color = if (isDark) Color.parseColor("#38FFFFFF") else Color.parseColor("#240F172A")
             trackPaint.color = if (isDark) Color.parseColor("#2AFFFFFF") else Color.parseColor("#180F172A")
             iconPaint.color = if (isDark) Color.WHITE else Color.parseColor("#161922")
             crossPaint.color = if (isDark) Color.WHITE else Color.parseColor("#14171F")
@@ -2828,8 +3392,12 @@ class FloatingTriggerService : Service() {
             val outerR = min(cx, cy) - dpF(0.6f)
             if (outerR <= 0f) return
 
-            // Luminous soft-light optical glass bevel + conic metallic-light specular rim
-            softGlass.draw(canvas, cx, cy, outerR)
+            if (powerSaving) {
+                canvas.drawCircle(cx, cy, outerR - dpF(0.5f), flatBorderPaint)
+            } else {
+                // Luminous soft-light optical glass bevel + conic metallic-light specular rim
+                softGlass.draw(canvas, cx, cy, outerR)
+            }
 
             val m = closeMorph
             val dialVis = (1f - m * 1.45f).coerceIn(0f, 1f)
@@ -2839,23 +3407,25 @@ class FloatingTriggerService : Service() {
                 canvas.save()
                 canvas.scale(dialScale, dialScale, cx, cy)
 
-                // Outer progress track
-                val ringR = outerR - dpF(5.0f)
-                arcRect.set(cx - ringR, cy - ringR, cx + ringR, cy + ringR)
-                val baseTrackAlpha = if (isDark) 42 else 24
-                trackPaint.alpha = (baseTrackAlpha * dialEase).roundToInt()
-                canvas.drawCircle(cx, cy, ringR, trackPaint)
+                // Outer progress track & sweep arc (skipped cleanly in Power-Saving Mode)
+                if (!powerSaving) {
+                    val ringR = outerR - dpF(5.0f)
+                    arcRect.set(cx - ringR, cy - ringR, cx + ringR, cy + ringR)
+                    val baseTrackAlpha = if (isDark) 42 else 24
+                    trackPaint.alpha = (baseTrackAlpha * dialEase).roundToInt()
+                    canvas.drawCircle(cx, cy, ringR, trackPaint)
 
-                val accent = toneColor(display.tone, isDark)
-                val spin = indeterminateAngle
-                if (spin != null) {
-                    arcPaint.color = accent
-                    arcPaint.alpha = (255 * dialEase).roundToInt()
-                    canvas.drawArc(arcRect, spin - 90f, 100f, false, arcPaint)
-                } else if (display.sweepDegrees > 0f) {
-                    arcPaint.color = accent
-                    arcPaint.alpha = (255 * dialEase).roundToInt()
-                    canvas.drawArc(arcRect, -90f, display.sweepDegrees, false, arcPaint)
+                    val accent = toneColor(display.tone, isDark)
+                    val spin = indeterminateAngle
+                    if (spin != null) {
+                        arcPaint.color = accent
+                        arcPaint.alpha = (255 * dialEase).roundToInt()
+                        canvas.drawArc(arcRect, spin - 90f, 100f, false, arcPaint)
+                    } else if (display.sweepDegrees > 0f) {
+                        arcPaint.color = accent
+                        arcPaint.alpha = (255 * dialEase).roundToInt()
+                        canvas.drawArc(arcRect, -90f, display.sweepDegrees, false, arcPaint)
+                    }
                 }
 
                 if (display.centerText.isNotEmpty()) {
@@ -2913,32 +3483,44 @@ class FloatingTriggerService : Service() {
             TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, resources.displayMetrics)
     }
 
-    private enum class SubOrbKind { CAPTURE, FASTEST, ROI }
-    private enum class SubOrbIconMode { SCAN, STOP, CLIPBOARD, ROI, TEXT_ONLY }
+    private enum class SubOrbKind { AFK, CAPTURE, FASTEST, ROI, CLOSE }
+    private enum class SubOrbIconMode { AFK_MOON, SCAN, STOP, CLIPBOARD, ROI, CLOSE_POWER, TEXT_ONLY }
 
     private class SubOrbView(
         context: Context,
         kind: SubOrbKind,
         private val isDark: Boolean,
+        private val flatPowerSaving: Boolean = false,
     ) : View(context) {
         private var mainLabel: String = when (kind) {
+            SubOrbKind.AFK -> "息屏"
             SubOrbKind.CAPTURE -> "采集"
             SubOrbKind.FASTEST -> "暂无"
             SubOrbKind.ROI -> "区域"
+            SubOrbKind.CLOSE -> "关闭"
         }
         private var subLabel: String = if (kind == SubOrbKind.FASTEST) "长按列表" else ""
         private var accentColor: Int = when (kind) {
+            SubOrbKind.AFK -> if (isDark) Color.parseColor("#818CF8") else Color.parseColor("#4F46E5")
             SubOrbKind.CAPTURE -> if (isDark) Color.parseColor("#38BDF8") else Color.parseColor("#0A6CFF")
             SubOrbKind.FASTEST -> if (isDark) Color.parseColor("#4ADE80") else Color.parseColor("#15803D")
             SubOrbKind.ROI -> if (isDark) Color.parseColor("#A78BFA") else Color.parseColor("#7C3AED")
+            SubOrbKind.CLOSE -> if (isDark) Color.parseColor("#F87171") else Color.parseColor("#DC2626")
         }
         private var iconMode: SubOrbIconMode = when (kind) {
+            SubOrbKind.AFK -> SubOrbIconMode.AFK_MOON
             SubOrbKind.CAPTURE -> SubOrbIconMode.SCAN
             SubOrbKind.FASTEST -> SubOrbIconMode.TEXT_ONLY
             SubOrbKind.ROI -> SubOrbIconMode.ROI
+            SubOrbKind.CLOSE -> SubOrbIconMode.CLOSE_POWER
         }
 
         private val softFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val flatBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dpF(1.0f)
+            color = if (isDark) Color.parseColor("#38FFFFFF") else Color.parseColor("#240F172A")
+        }
         private val softGlass = SoftGlassCircleOverlay(resources.displayMetrics.density, isDark)
         private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -2959,15 +3541,17 @@ class FloatingTriggerService : Service() {
         init {
             isClickable = true
             isFocusable = true
-            elevation = dpF(8f)
-            outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(view: View, outline: Outline) {
-                    outline.setOval(0, 0, view.width, view.height)
+            if (!flatPowerSaving) {
+                elevation = dpF(8f)
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        outline.setOval(0, 0, view.width, view.height)
+                    }
                 }
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                outlineAmbientShadowColor = if (isDark) Color.parseColor("#66000000") else Color.parseColor("#2A0F172A")
-                outlineSpotShadowColor = if (isDark) Color.parseColor("#88000000") else Color.parseColor("#360F172A")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    outlineAmbientShadowColor = if (isDark) Color.parseColor("#66000000") else Color.parseColor("#2A0F172A")
+                    outlineSpotShadowColor = if (isDark) Color.parseColor("#88000000") else Color.parseColor("#360F172A")
+                }
             }
         }
 
@@ -2983,6 +3567,11 @@ class FloatingTriggerService : Service() {
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
+            if (flatPowerSaving) {
+                softFillPaint.shader = null
+                softFillPaint.color = if (isDark) Color.parseColor("#FF202634") else Color.parseColor("#FFF7F9FC")
+                return
+            }
             if (w > 0 && h > 0) {
                 // SoftActionWheel luminous pearlescent glass body
                 softFillPaint.shader = LinearGradient(
@@ -3018,24 +3607,50 @@ class FloatingTriggerService : Service() {
             if (r <= 0f) return
 
             canvas.drawCircle(cx, cy, r, softFillPaint)
-            softGlass.draw(canvas, cx, cy, r)
+            if (flatPowerSaving) {
+                canvas.drawCircle(cx, cy, r - dpF(0.5f), flatBorderPaint)
+            } else {
+                softGlass.draw(canvas, cx, cy, r)
+            }
 
             if (iconMode == SubOrbIconMode.TEXT_ONLY) {
-                mainTextPaint.textSize = dpF(if (mainLabel.length >= 5) 12.2f else 13f)
+                mainTextPaint.textSize = dpF(if (mainLabel.length >= 5) 11.4f else 12.2f)
                 mainTextPaint.color = accentColor
                 mainTextPaint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
                 val fm = mainTextPaint.fontMetrics
-                canvas.drawText(mainLabel, cx, cy - dpF(3f) - (fm.ascent + fm.descent) / 2f, mainTextPaint)
+                canvas.drawText(mainLabel, cx, cy - dpF(3.5f) - (fm.ascent + fm.descent) / 2f, mainTextPaint)
 
                 if (subLabel.isNotEmpty()) {
-                    subTextPaint.textSize = dpF(8.3f)
+                    subTextPaint.textSize = dpF(7.8f)
                     val sfm = subTextPaint.fontMetrics
-                    canvas.drawText(subLabel, cx, cy + dpF(11.5f) - (sfm.ascent + sfm.descent) / 2f, subTextPaint)
+                    canvas.drawText(subLabel, cx, cy + dpF(10.5f) - (sfm.ascent + sfm.descent) / 2f, subTextPaint)
                 }
             } else {
                 iconPaint.color = accentColor
                 val iconCy = cy - dpF(7.5f)
                 when (iconMode) {
+                    SubOrbIconMode.AFK_MOON -> {
+                        val s = dpF(6.4f)
+                        path.reset()
+                        path.moveTo(cx + s * 0.18f, iconCy - s * 0.92f)
+                        path.cubicTo(
+                            cx - s * 0.98f, iconCy - s * 0.80f,
+                            cx - s * 1.05f, iconCy + s * 0.85f,
+                            cx + s * 0.35f, iconCy + s * 0.90f,
+                        )
+                        path.cubicTo(
+                            cx + s * 0.72f, iconCy + s * 0.90f,
+                            cx + s * 0.92f, iconCy + s * 0.65f,
+                            cx + s * 0.95f, iconCy + s * 0.42f,
+                        )
+                        path.cubicTo(
+                            cx + s * 0.10f, iconCy + s * 0.56f,
+                            cx - s * 0.25f, iconCy - s * 0.22f,
+                            cx + s * 0.18f, iconCy - s * 0.92f,
+                        )
+                        path.close()
+                        canvas.drawPath(path, iconPaint)
+                    }
                     SubOrbIconMode.SCAN -> {
                         val s = dpF(6.5f)
                         val c = dpF(3.2f)
@@ -3060,6 +3675,12 @@ class FloatingTriggerService : Service() {
                         val s = dpF(6.2f)
                         canvas.drawRoundRect(cx - s, iconCy - dpF(4.8f), cx + s, iconCy + dpF(4.8f), dpF(1.8f), dpF(1.8f), iconPaint)
                         canvas.drawLine(cx - dpF(3.5f), iconCy, cx + dpF(3.5f), iconCy, iconPaint)
+                    }
+                    SubOrbIconMode.CLOSE_POWER -> {
+                        val rIcon = dpF(6.0f)
+                        val arcRect = RectF(cx - rIcon, iconCy - rIcon, cx + rIcon, iconCy + rIcon)
+                        canvas.drawArc(arcRect, -50f, 280f, false, iconPaint)
+                        canvas.drawLine(cx, iconCy - rIcon - dpF(1.2f), cx, iconCy - dpF(0.6f), iconPaint)
                     }
                     SubOrbIconMode.TEXT_ONLY -> Unit
                 }
@@ -3246,19 +3867,27 @@ class FloatingTriggerService : Service() {
     companion object {
         const val ACTION_OPEN_ROI_EDITOR = "com.example.giftbag.OPEN_ROI_EDITOR"
         const val ACTION_SHOW_ALERT_BANNER = "com.example.giftbag.SHOW_ALERT_BANNER"
+        const val ACTION_REASSERT_AFK = "com.example.giftbag.REASSERT_AFK"
+
+        @Volatile
+        var isAfkActive: Boolean = false
+            private set
         private const val EXTRA_ALERT_TITLE = "alert_title"
         private const val EXTRA_ALERT_SUBTITLE = "alert_subtitle"
         private const val EXTRA_ALERT_URL = "alert_url"
         private const val ALERT_BANNER_DURATION_MS = 6500L
         private const val ORB_SIZE_DP = 54
+        private const val SUB_ORB_SIZE_DP = 56
         private const val EDGE_MARGIN_DP = 8
         private const val SWIPE_THRESHOLD_DP = 34
         private const val LONG_PRESS_MOVE_MS = 320L
         private const val AUTO_HIDE_DELAY_MS = 5000L
+        private const val AFK_PEEK_DURATION_MS = 3000L
+        private const val AFK_INITIAL_HINT_DURATION_MS = 1800L
 
         // SoftActionWheel exact spring constants (Leibox soft variant, pure GPU 120 FPS)
-        private const val WHEEL_TARGET_RADIUS_DP = 86
-        private const val WHEEL_FROM_RADIUS_DP = 116
+        private const val WHEEL_TARGET_RADIUS_DP = 108
+        private const val WHEEL_FROM_RADIUS_DP = 148
         private const val WHEEL_OPEN_STIFFNESS = 204.0625f
         private const val WHEEL_OPEN_DAMPING = 15.5f
         private const val WHEEL_CLOSE_STIFFNESS = 820f
@@ -3282,6 +3911,15 @@ class FloatingTriggerService : Service() {
             if (!Settings.canDrawOverlays(appContext)) return
             val intent = Intent(appContext, FloatingTriggerService::class.java).apply {
                 action = ACTION_OPEN_ROI_EDITOR
+            }
+            runCatching { appContext.startService(intent) }
+        }
+
+        fun reassertAfkBlackScreen(context: Context) {
+            if (!isAfkActive) return
+            val appContext = context.applicationContext
+            val intent = Intent(appContext, FloatingTriggerService::class.java).apply {
+                action = ACTION_REASSERT_AFK
             }
             runCatching { appContext.startService(intent) }
         }

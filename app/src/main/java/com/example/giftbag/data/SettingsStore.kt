@@ -12,6 +12,7 @@ object SettingsStore {
     private const val KEY_FORCE_JUMP = "force_jump"
     private const val KEY_ALL_PAUSED = "all_paused"
     private const val KEY_THEME_MODE = "theme_mode"
+    private const val KEY_POWER_SAVING_MODE = "power_saving_mode_enabled"
     private const val KEY_FLOATING_TRIGGER = "floating_trigger_enabled"
     private const val KEY_AUTO_FETCH_LINK = "auto_fetch_link_enabled"
     private const val KEY_EXPIRED_JUMP_TO_PROFILE = "expired_jump_to_profile_enabled"
@@ -63,6 +64,7 @@ object SettingsStore {
             .putBoolean(KEY_FORCE_JUMP, updated.forceJumpEnabled)
             .putBoolean(KEY_ALL_PAUSED, updated.allPaused)
             .putString(KEY_THEME_MODE, updated.themeMode.name)
+            .putBoolean(KEY_POWER_SAVING_MODE, updated.powerSavingModeEnabled)
             .putBoolean(KEY_FLOATING_TRIGGER, updated.floatingTriggerEnabled)
             .putBoolean(KEY_AUTO_FETCH_LINK, updated.autoFetchLinkEnabled)
             .putBoolean(KEY_EXPIRED_JUMP_TO_PROFILE, updated.expiredJumpToProfileEnabled)
@@ -99,6 +101,7 @@ object SettingsStore {
     fun forceJumpEnabled(context: Context): Boolean = readFromPrefs(context).forceJumpEnabled
     fun allPaused(context: Context): Boolean = readFromPrefs(context).allPaused
     fun themeMode(context: Context): AppThemeMode = readFromPrefs(context).themeMode
+    fun powerSavingModeEnabled(context: Context): Boolean = readFromPrefs(context).powerSavingModeEnabled
     fun customOcrRoi(context: Context): NormalizedRect? = readFromPrefs(context).customOcrRoi
     fun floatingOrbConfig(context: Context): FloatingOrbConfig = readFromPrefs(context).floatingOrbConfig
 
@@ -144,6 +147,7 @@ object SettingsStore {
             forceJumpEnabled = prefs.getBoolean(KEY_FORCE_JUMP, false),
             allPaused = prefs.getBoolean(KEY_ALL_PAUSED, false),
             themeMode = themeMode,
+            powerSavingModeEnabled = prefs.getBoolean(KEY_POWER_SAVING_MODE, false),
             floatingTriggerEnabled = prefs.getBoolean(KEY_FLOATING_TRIGGER, false),
             autoFetchLinkEnabled = prefs.getBoolean(KEY_AUTO_FETCH_LINK, false),
             expiredJumpToProfileEnabled = prefs.getBoolean(KEY_EXPIRED_JUMP_TO_PROFILE, false),

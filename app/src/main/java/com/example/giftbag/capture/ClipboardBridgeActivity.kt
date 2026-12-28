@@ -142,6 +142,7 @@ class ClipboardBridgeActivity : ComponentActivity() {
             enabled = true,
             priority = 5,
             leadSecondsOverride = null,
+            lastPrizeName = pending.prizeName,
         )
         repo.recordEvent(
             roomId = room.id,
@@ -153,6 +154,7 @@ class ClipboardBridgeActivity : ComponentActivity() {
             observedAt = nowWall,
             observedElapsedRealtime = nowElapsed,
             status = EventStatus.SCHEDULED,
+            prizeName = pending.prizeName,
         )
         GiftScheduler.scheduleNext(this)
 
@@ -199,6 +201,7 @@ class ClipboardBridgeActivity : ComponentActivity() {
                     rawText = pending.rawText,
                     statusMessage = msg,
                     autoFetchError = msg,
+                    prizeName = pending.prizeName,
                 ),
             )
         }

@@ -33,7 +33,8 @@ class GiftBagDatabase(context: Context) :
                 $COL_UPDATED_AT INTEGER NOT NULL,
                 $COL_LINK_UPDATED_AT INTEGER NOT NULL DEFAULT 0,
                 $COL_LINK_EXPIRED INTEGER NOT NULL DEFAULT 0,
-                $COL_HOST_SEC_UID TEXT
+                $COL_HOST_SEC_UID TEXT,
+                $COL_LAST_PRIZE_NAME TEXT
             )
             """.trimIndent(),
         )
@@ -71,6 +72,9 @@ class GiftBagDatabase(context: Context) :
         }
         if (oldVersion < 3) {
             db.execSQL("ALTER TABLE $TABLE_ROOMS ADD COLUMN $COL_HOST_SEC_UID TEXT")
+        }
+        if (oldVersion < 4) {
+            db.execSQL("ALTER TABLE $TABLE_ROOMS ADD COLUMN $COL_LAST_PRIZE_NAME TEXT")
         }
     }
 
@@ -168,6 +172,7 @@ class GiftBagDatabase(context: Context) :
         enabled: Boolean,
         priority: Int,
         leadSecondsOverride: Int?,
+        lastPrizeName: String? = null,
         now: Long = System.currentTimeMillis(),
     ): Room {
         val db = writableDatabase
@@ -175,6 +180,7 @@ class GiftBagDatabase(context: Context) :
         val cleanUrl = url.trim()
         val safePriority = priority.coerceIn(1, 9)
         val safeLead = leadSecondsOverride?.let(LeadTimePolicy::normalize)
+        val cleanPrize = lastPrizeName?.trim()?.takeIf { it.isNotBlank() }
 
         val matchedExistingId = if (id == null) findExistingRoomId(db, cleanName, cleanUrl) else null
         val existingId = id ?: matchedExistingId
@@ -190,6 +196,7 @@ class GiftBagDatabase(context: Context) :
             id != null && existingRoom.url != cleanUrl -> null
             else -> existingRoom.hostSecUserId
         }
+        val effectivePrizeName = cleanPrize ?: existingRoom?.lastPrizeName
 
         val values = ContentValues().apply {
             put(COL_NAME, cleanName)
@@ -204,6 +211,11 @@ class GiftBagDatabase(context: Context) :
                 put(COL_HOST_SEC_UID, effectiveHostSecUid)
             } else {
                 putNull(COL_HOST_SEC_UID)
+            }
+            if (!effectivePrizeName.isNullOrBlank()) {
+                put(COL_LAST_PRIZE_NAME, effectivePrizeName)
+            } else {
+                putNull(COL_LAST_PRIZE_NAME)
             }
         }
 
@@ -401,6 +413,14 @@ class GiftBagDatabase(context: Context) :
         writableDatabase.update(TABLE_ROOMS, values, "$COL_ID = ?", arrayOf(roomId.toString()))
     }
 
+    fun updateRoomLastPrizeName(roomId: Long, prizeName: String?) {
+        val clean = prizeName?.trim()?.takeIf { it.isNotBlank() } ?: return
+        val values = ContentValues().apply {
+            put(COL_LAST_PRIZE_NAME, clean)
+        }
+        writableDatabase.update(TABLE_ROOMS, values, "$COL_ID = ?", arrayOf(roomId.toString()))
+    }
+
     fun deleteRoom(roomId: Long) {
         writableDatabase.delete(TABLE_ROOMS, "$COL_ID = ?", arrayOf(roomId.toString()))
     }
@@ -525,10 +545,16 @@ class GiftBagDatabase(context: Context) :
         val linkUpdatedIdx = getColumnIndex(COL_LINK_UPDATED_AT)
         val linkExpiredIdx = getColumnIndex(COL_LINK_EXPIRED)
         val hostSecUidIdx = getColumnIndex(COL_HOST_SEC_UID)
+        val lastPrizeIdx = getColumnIndex(COL_LAST_PRIZE_NAME)
         val linkUpdatedAt = if (linkUpdatedIdx >= 0) getLong(linkUpdatedIdx) else updatedAt
         val linkExpired = if (linkExpiredIdx >= 0) getInt(linkExpiredIdx) != 0 else false
         val hostSecUserId = if (hostSecUidIdx >= 0 && !isNull(hostSecUidIdx)) {
             getString(hostSecUidIdx)?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+        val lastPrizeName = if (lastPrizeIdx >= 0 && !isNull(lastPrizeIdx)) {
+            getString(lastPrizeIdx)?.takeIf { it.isNotBlank() }
         } else {
             null
         }
@@ -545,6 +571,7 @@ class GiftBagDatabase(context: Context) :
             linkUpdatedAt = linkUpdatedAt,
             linkExpired = linkExpired,
             hostSecUserId = hostSecUserId,
+            lastPrizeName = lastPrizeName,
         )
     }
 
@@ -569,7 +596,7 @@ class GiftBagDatabase(context: Context) :
 
     companion object {
         private const val DB_NAME = "gift_bag_reminder.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
 
         private const val TABLE_ROOMS = "rooms"
         private const val TABLE_EVENTS = "gift_events"
@@ -585,6 +612,7 @@ class GiftBagDatabase(context: Context) :
         private const val COL_LINK_UPDATED_AT = "link_updated_at"
         private const val COL_LINK_EXPIRED = "link_expired"
         private const val COL_HOST_SEC_UID = "host_sec_uid"
+        private const val COL_LAST_PRIZE_NAME = "last_prize_name"
 
         private const val COL_ROOM_ID = "room_id"
         private const val COL_OBSERVED_AT = "observed_at"

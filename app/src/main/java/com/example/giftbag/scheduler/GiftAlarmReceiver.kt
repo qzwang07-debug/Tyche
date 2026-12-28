@@ -73,6 +73,7 @@ class GiftAlarmReceiver : BroadcastReceiver() {
             val powerManager = appContext.getSystemService(PowerManager::class.java)
             val keyguardManager = appContext.getSystemService(KeyguardManager::class.java)
             val isUnlocked = powerManager?.isInteractive == true && keyguardManager?.isKeyguardLocked == false
+            val inAfkBlackScreen = FloatingTriggerService.isAfkActive
 
             dueItems.forEach { item ->
                 val isRelayRetry = item.event.status == EventStatus.RELAY_PENDING
@@ -82,7 +83,7 @@ class GiftAlarmReceiver : BroadcastReceiver() {
                 if (GiftQueuePlanner.isTooOverdueForAutoJump(item.remainingToTriggerMillis)) {
                     repo.updateEventStatus(item.event.id, EventStatus.EXPIRED)
                     Log.w(TAG, "Skipped overdue auto-jump room=${item.room.name} overdueMs=${-item.remainingToTriggerMillis}")
-                    if (!isRelayRetry && (settings.notificationEnabled || settings.forceJumpEnabled)) {
+                    if (!inAfkBlackScreen && !isRelayRetry && (settings.notificationEnabled || settings.forceJumpEnabled)) {
                         val note = "系统延迟唤醒，该场福袋可能已开奖，点击可查看直播间"
                         postNotification(
                             context = appContext,
@@ -98,7 +99,7 @@ class GiftAlarmReceiver : BroadcastReceiver() {
 
                 if (!settings.forceJumpEnabled) {
                     repo.updateEventStatus(item.event.id, EventStatus.TRIGGERED)
-                    if (!isRelayRetry && settings.notificationEnabled) {
+                    if (!inAfkBlackScreen && !isRelayRetry && settings.notificationEnabled) {
                         val statusNote = "福袋即将开奖，点击进入直播间确认"
                         postNotification(
                             context = appContext,
@@ -132,7 +133,10 @@ class GiftAlarmReceiver : BroadcastReceiver() {
                                 checkBroadcastEnded = true,
                                 fromAutoAlarm = true,
                             )
-                            Log.i(TAG, "Auto-jump room=${item.room.name} result=$launchResult source=$source")
+                            if (inAfkBlackScreen) {
+                                FloatingTriggerService.reassertAfkBlackScreen(appContext)
+                            }
+                            Log.i(TAG, "Auto-jump room=${item.room.name} result=$launchResult source=$source afk=$inAfkBlackScreen")
                             launchStatusNote = when (launchResult) {
                                 LaunchResult.Success -> {
                                     jumpedNow = true
@@ -158,50 +162,56 @@ class GiftAlarmReceiver : BroadcastReceiver() {
                             launchStatusNote = "手机处于锁屏状态，请解锁后点击进入直播间"
                         }
 
-                        postNotification(
-                            context = appContext,
-                            roomId = item.room.id,
-                            eventId = item.event.id,
-                            roomName = item.room.name,
-                            url = item.room.url,
-                            statusText = launchStatusNote,
-                        )
-                        if (isUnlocked && !jumpedNow && Settings.canDrawOverlays(appContext)) {
-                            FloatingTriggerService.showAlertBanner(
-                                context = appContext,
-                                title = "福袋即将开奖 · ${item.room.name}",
-                                subtitle = launchStatusNote,
-                                jumpUrl = item.room.url,
-                            )
-                        }
-                    }
-
-                    is ForceJumpDecision.DeferRelay -> {
-                        if (!isRelayRetry) {
-                            repo.updateEventStatus(item.event.id, EventStatus.RELAY_PENDING)
-                            val note = "上一场开奖后将自动接力跳转，也可点击立即进入"
+                        // During OLED AFK pure-black mode, suppress heads-up notification & Super Island
+                        // so SystemUI never wakes status bar / lights up pixels over the black overlay.
+                        if (!inAfkBlackScreen) {
                             postNotification(
                                 context = appContext,
                                 roomId = item.room.id,
                                 eventId = item.event.id,
                                 roomName = item.room.name,
                                 url = item.room.url,
-                                statusText = note,
+                                statusText = launchStatusNote,
                             )
-                            if (isUnlocked && Settings.canDrawOverlays(appContext)) {
+                            if (isUnlocked && !jumpedNow && Settings.canDrawOverlays(appContext)) {
                                 FloatingTriggerService.showAlertBanner(
                                     context = appContext,
-                                    title = "等待接力 · ${item.room.name}",
-                                    subtitle = note,
+                                    title = "福袋即将开奖 · ${item.room.name}",
+                                    subtitle = launchStatusNote,
                                     jumpUrl = item.room.url,
                                 )
                             }
                         }
                     }
 
+                    is ForceJumpDecision.DeferRelay -> {
+                        if (!isRelayRetry) {
+                            repo.updateEventStatus(item.event.id, EventStatus.RELAY_PENDING)
+                            if (!inAfkBlackScreen) {
+                                val note = "上一场开奖后将自动接力跳转，也可点击立即进入"
+                                postNotification(
+                                    context = appContext,
+                                    roomId = item.room.id,
+                                    eventId = item.event.id,
+                                    roomName = item.room.name,
+                                    url = item.room.url,
+                                    statusText = note,
+                                )
+                                if (isUnlocked && Settings.canDrawOverlays(appContext)) {
+                                    FloatingTriggerService.showAlertBanner(
+                                        context = appContext,
+                                        title = "等待接力 · ${item.room.name}",
+                                        subtitle = note,
+                                        jumpUrl = item.room.url,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     is ForceJumpDecision.NotifyOnlyTooClose -> {
                         repo.updateEventStatus(item.event.id, EventStatus.TRIGGERED)
-                        if (!isRelayRetry) {
+                        if (!inAfkBlackScreen && !isRelayRetry) {
                             val gapSec = ((decision.drawGapMillis + 500L) / 1000L).coerceAtLeast(0L)
                             val note = if (gapSec > 0L) {
                                 "距上一场开奖仅差 ${gapSec} 秒，已跳过自动跳转防打断"

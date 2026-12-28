@@ -185,12 +185,12 @@ fun HelpGuideOverlay(
                     imageRes = R.drawable.guide_orb_radial,
                     imageRatio = 780f / 676f,
                     imageMaxHeightDp = 308,
-                    headline = "悬浮球：展开三球 & 快捷手势",
-                    chips = listOf("采集", "最快倒计时 / 长按队列", "修改区域"),
+                    headline = "悬浮球：展开功能球 & 快捷手势",
+                    chips = listOf("息屏挂机", "采集 / 倒计时", "区域 / 关闭"),
                     bullets = listOf(
                         GuideBullet(
-                            lead = "点击展开三颗功能球：",
-                            detail = "依次提供「采集」「最快倒计时（点击跳转、长按展开悬浮队列）」「修改 OCR 区域」。",
+                            lead = "点击展开 5 颗等大功能球：",
+                            detail = "支持「息屏挂机（OLED 防烧屏、黑屏自动跳转、全部开奖后 6 秒锁屏）」「采集」「最快倒计时（长按队列）」「修改区域」与「关闭悬浮窗」。",
                         ),
                         GuideBullet(
                             lead = "贴边隐藏与滑动手势：",

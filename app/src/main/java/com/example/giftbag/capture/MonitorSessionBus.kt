@@ -1,12 +1,14 @@
 package com.example.giftbag.capture
 
 import android.graphics.Bitmap
+import androidx.compose.runtime.Immutable
 import com.example.giftbag.data.NormalizedRect
 import com.example.giftbag.ocr.CountdownCandidate
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+@Immutable
 data class PendingQuickCapture(
     val roomName: String,
     val confirmedSeconds: Int,
@@ -15,8 +17,10 @@ data class PendingQuickCapture(
     val confidence: Float,
     val roi: NormalizedRect?,
     val rawText: String,
+    val prizeName: String? = null,
 )
 
+@Immutable
 sealed class MonitorSessionState {
     data object Idle : MonitorSessionState()
 
@@ -56,6 +60,7 @@ sealed class MonitorSessionState {
         val roi: NormalizedRect?,
         val rawText: String,
         val statusMessage: String,
+        val prizeName: String? = null,
     ) : MonitorSessionState()
 
     data class WaitingManualLink(
@@ -68,6 +73,7 @@ sealed class MonitorSessionState {
         val rawText: String,
         val statusMessage: String,
         val autoFetchError: String? = null,
+        val prizeName: String? = null,
     ) : MonitorSessionState()
 
     data class QuickSaved(
@@ -127,6 +133,7 @@ object MonitorSessionBus {
             confidence = current.confidence,
             roi = current.roi,
             rawText = current.rawText,
+            prizeName = current.prizeName,
         )
         is MonitorSessionState.AutoFetchingLink -> PendingQuickCapture(
             roomName = current.roomName,
@@ -136,6 +143,7 @@ object MonitorSessionBus {
             confidence = current.confidence,
             roi = current.roi,
             rawText = current.rawText,
+            prizeName = current.prizeName,
         )
         else -> null
     }

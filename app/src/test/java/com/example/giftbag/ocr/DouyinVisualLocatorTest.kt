@@ -20,6 +20,29 @@ class DouyinVisualLocatorTest {
     }
 
     @Test
+    fun prefersTopLeftRoomNameOverHigherRightSidePromoBanner() {
+        // Reproduces real 超能官方旗舰店 screen where "年终狂欢季" backdrop sits 5px higher at x=0.38
+        val boxes = listOf(
+            OcrTextBox("年终狂欢季", NormalizedRect(0.38f, 0.061f, 0.56f, 0.083f)),
+            OcrTextBox("超能官方...", NormalizedRect(0.13f, 0.067f, 0.29f, 0.088f)),
+            OcrTextBox("抖音旗舰", NormalizedRect(0.13f, 0.092f, 0.24f, 0.106f)),
+            OcrTextBox("家清纸品榜第79名", NormalizedRect(0.11f, 0.104f, 0.30f, 0.114f)),
+        )
+        assertEquals("超能官方", DouyinVisualLocator.extractRoomName(boxes))
+    }
+
+    @Test
+    fun chainsAdjacentEnglishAndChineseHeaderFragmentsWithoutMergingDistantBanner() {
+        val boxes = listOf(
+            OcrTextBox("Walch", NormalizedRect(0.13f, 0.066f, 0.22f, 0.086f)),
+            OcrTextBox("清可新3X香...", NormalizedRect(0.23f, 0.066f, 0.455f, 0.086f)),
+            // Real backdrop text "威露" sitting only 0.015 right of the ellipsis must NOT be appended
+            OcrTextBox("威露", NormalizedRect(0.470f, 0.064f, 0.535f, 0.086f)),
+        )
+        assertEquals("Walch清可新3X香", DouyinVisualLocator.extractRoomName(boxes))
+    }
+
+    @Test
     fun findsCopyLinkBoxInLowerShareSheet() {
         val boxes = listOf(
             OcrTextBox("复制", NormalizedRect(0.12f, 0.88f, 0.18f, 0.91f)),

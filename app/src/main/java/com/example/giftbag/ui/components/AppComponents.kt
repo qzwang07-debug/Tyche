@@ -115,12 +115,14 @@ private val DarkStatusPalette = StatusPalette(
 )
 
 val LocalStatusPalette = staticCompositionLocalOf { LightStatusPalette }
+val LocalPowerSavingMode = staticCompositionLocalOf { false }
 
 enum class BadgeTone { GREEN, AMBER, RED, NEUTRAL }
 
 @Composable
 fun AppTheme(
     themeMode: AppThemeMode,
+    powerSavingMode: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val systemDark = isSystemInDarkTheme()
@@ -136,8 +138,13 @@ fun AppTheme(
     }
     val controller = remember(mode) { ThemeController(colorSchemeMode = mode) }
     val statusPalette = if (isDark) DarkStatusPalette else LightStatusPalette
+    val sphereLayerCache = rememberSphereLayerCache()
 
-    CompositionLocalProvider(LocalStatusPalette provides statusPalette) {
+    CompositionLocalProvider(
+        LocalStatusPalette provides statusPalette,
+        LocalPowerSavingMode provides powerSavingMode,
+        LocalSphereLayerCache provides sphereLayerCache,
+    ) {
         MiuixTheme(controller = controller) {
             content()
         }
@@ -342,15 +349,20 @@ fun <T> AppDropdownRow(
         )
 
         if (expanded) {
+            val powerSaving = LocalPowerSavingMode.current
             Popup(
                 alignment = Alignment.TopEnd,
                 offset = popupOffset,
                 onDismissRequest = { expanded = false },
                 properties = PopupProperties(focusable = true),
             ) {
-                val reveal = remember { Animatable(0f) }
-                LaunchedEffect(Unit) {
-                    reveal.animateTo(1f, tween(160, easing = FastOutSlowInEasing))
+                val reveal = remember { Animatable(if (powerSaving) 1f else 0f) }
+                LaunchedEffect(powerSaving) {
+                    if (powerSaving) {
+                        reveal.snapTo(1f)
+                    } else {
+                        reveal.animateTo(1f, tween(160, easing = FastOutSlowInEasing))
+                    }
                 }
                 val shape = RoundedCornerShape(18.dp)
                 val menuBg = if (palette.isDark) Color(0xFF252A36) else Color(0xFFFCFDFF)
@@ -381,22 +393,30 @@ fun <T> AppDropdownRow(
                         bottom = 26.dp,
                     ),
                 ) {
+                    val cardModifier = Modifier
+                        .width(148.dp)
+                        .then(
+                            if (powerSaving) {
+                                Modifier
+                            } else {
+                                Modifier
+                                    .graphicsLayer {
+                                        alpha = reveal.value
+                                        val s = 0.90f + 0.10f * reveal.value
+                                        scaleX = s
+                                        scaleY = s
+                                        transformOrigin = TransformOrigin(0.92f, 0.05f)
+                                    }
+                                    .dropShadow(shape = shape, shadow = ambientShadow)
+                                    .dropShadow(shape = shape, shadow = contactShadow)
+                            },
+                        )
+                        .clip(shape)
+                        .background(menuBg)
+                        .border(0.75.dp, menuBorder, shape)
+                        .padding(vertical = 6.dp)
                     Column(
-                        modifier = Modifier
-                            .width(148.dp)
-                            .graphicsLayer {
-                                alpha = reveal.value
-                                val s = 0.90f + 0.10f * reveal.value
-                                scaleX = s
-                                scaleY = s
-                                transformOrigin = TransformOrigin(0.92f, 0.05f)
-                            }
-                            .dropShadow(shape = shape, shadow = ambientShadow)
-                            .dropShadow(shape = shape, shadow = contactShadow)
-                            .clip(shape)
-                            .background(menuBg)
-                            .border(0.75.dp, menuBorder, shape)
-                            .padding(vertical = 6.dp),
+                        modifier = cardModifier,
                     ) {
                         options.forEach { option ->
                             val isSelected = option == selected
@@ -742,14 +762,28 @@ fun formatCountdown(millis: Long): String {
     val hours = totalSeconds / 3600L
     val minutes = (totalSeconds % 3600L) / 60L
     val seconds = totalSeconds % 60L
-    return if (hours > 0L) {
-        "%d:%02d:%02d".format(hours, minutes, seconds)
-    } else {
-        "%02d:%02d".format(minutes, seconds)
+    return buildString(8) {
+        if (hours > 0L) {
+            append(hours)
+            append(':')
+        }
+        if (minutes < 10L) append('0')
+        append(minutes)
+        append(':')
+        if (seconds < 10L) append('0')
+        append(seconds)
     }
 }
 
 fun formatSecondsMMSS(totalSeconds: Int): String {
     val safe = totalSeconds.coerceAtLeast(0)
-    return "%02d:%02d".format(safe / 60, safe % 60)
+    val m = safe / 60
+    val s = safe % 60
+    return buildString(6) {
+        if (m < 10) append('0')
+        append(m)
+        append(':')
+        if (s < 10) append('0')
+        append(s)
+    }
 }

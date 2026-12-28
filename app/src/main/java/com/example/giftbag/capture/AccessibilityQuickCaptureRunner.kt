@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.widget.Toast
 import com.example.giftbag.automation.AccessibilityShotResult
 import com.example.giftbag.automation.GiftAccessibilityService
@@ -300,12 +301,40 @@ object AccessibilityQuickCaptureRunner {
                                         isSuperGiftSheet = analysis.best?.isSuperGiftSheet
                                             ?: (result.bounds.centerY in 0.48f..0.76f),
                                     )
+                                    val confirmedWall = System.currentTimeMillis()
+                                    val repoForCheck = GiftBagRepository.getInstance(appContext)
+                                    val alreadyMatched = RoomNameMatcher.findReusableLiveRoom(
+                                        detectedHeaderName = detectedRoomName,
+                                        rooms = repoForCheck.getRoomsSnapshot(),
+                                        nowWall = confirmedWall,
+                                        nowElapsed = result.observedElapsedMs,
+                                    )
+                                    if (alreadyMatched == null) {
+                                        // Retry header OCR once on the confirmed frame in case frame 1 had motion blur/glare
+                                        val (retryHeaderBmp, retryHeaderRect) = FramePreprocessor.cropTopHeaderStrip(frame)
+                                        val retriedName = try {
+                                            DouyinVisualLocator.extractRoomName(
+                                                engine.recognize(retryHeaderBmp, retryHeaderRect),
+                                            )
+                                        } finally {
+                                            retryHeaderBmp.recycle()
+                                        }
+                                        if (!retriedName.isNullOrBlank()) {
+                                            detectedRoomName = retriedName
+                                        }
+                                    }
+                                    val detectedPrizeName = if (confirmed.isSuperGiftSheet) {
+                                        extractPrizeNameSafe(frame, confirmed.bounds, engine)
+                                    } else {
+                                        null
+                                    }
                                     handleConfirmed(
                                         appContext = appContext,
                                         accessibility = accessibility,
                                         engine = engine,
                                         shotExecutor = shotExecutor,
                                         detectedRoomName = detectedRoomName,
+                                        detectedPrizeName = detectedPrizeName,
                                         candidate = confirmed,
                                         observedElapsedMs = result.observedElapsedMs,
                                         autoFetchLink = autoFetchLink,
@@ -425,12 +454,26 @@ object AccessibilityQuickCaptureRunner {
         return DiscoveryResult(best, best?.bounds)
     }
 
+    private fun extractPrizeNameSafe(
+        frame: Bitmap,
+        countdownBounds: NormalizedRect,
+        engine: OcrEngine,
+    ): String? = runCatching {
+        val (prizeBmp, prizeRect) = FramePreprocessor.cropSuperGiftPrizeStrip(frame, countdownBounds)
+        try {
+            DouyinVisualLocator.extractGiftPrizeName(engine.recognize(prizeBmp, prizeRect))
+        } finally {
+            prizeBmp.recycle()
+        }
+    }.getOrNull()
+
     private fun handleConfirmed(
         appContext: Context,
         accessibility: GiftAccessibilityService,
         engine: OcrEngine,
         shotExecutor: ExecutorService,
         detectedRoomName: String?,
+        detectedPrizeName: String?,
         candidate: CountdownCandidate,
         observedElapsedMs: Long,
         autoFetchLink: Boolean,
@@ -448,6 +491,10 @@ object AccessibilityQuickCaptureRunner {
             nowWall = observedWallMs,
             nowElapsed = observedElapsedMs,
         )
+        Log.i(
+            "TycheCapture",
+            "confirmed sec=${candidate.seconds} header=${detectedRoomName ?: "<null>"} matched=${matchedRoom?.name ?: "<none>"} prize=${detectedPrizeName ?: "<null>"}",
+        )
         if (matchedRoom != null) {
             repo.recordEvent(
                 roomId = matchedRoom.id,
@@ -459,6 +506,7 @@ object AccessibilityQuickCaptureRunner {
                 observedAt = observedWallMs,
                 observedElapsedRealtime = observedElapsedMs,
                 status = EventStatus.SCHEDULED,
+                prizeName = detectedPrizeName,
             )
             GiftScheduler.scheduleNext(appContext)
             MonitorSessionBus.update(
@@ -484,6 +532,7 @@ object AccessibilityQuickCaptureRunner {
                     roi = candidate.bounds,
                     rawText = candidate.rawText,
                     statusMessage = "已锁定 ${formatSeconds(candidate.seconds)}，请点分享→分享链接后点悬浮条入队",
+                    prizeName = detectedPrizeName,
                 ),
             )
             return
@@ -502,6 +551,7 @@ object AccessibilityQuickCaptureRunner {
                     roi = candidate.bounds,
                     rawText = candidate.rawText,
                     statusMessage = msg,
+                    prizeName = detectedPrizeName,
                 ),
             )
         }
@@ -630,6 +680,7 @@ object AccessibilityQuickCaptureRunner {
                     roi = candidate.bounds,
                     rawText = candidate.rawText,
                     statusMessage = "正在读取剪贴板链接并入队…",
+                    prizeName = detectedPrizeName,
                 ),
             )
             mainHandler.post {
@@ -658,6 +709,7 @@ object AccessibilityQuickCaptureRunner {
                 rawText = candidate.rawText,
                 statusMessage = err,
                 autoFetchError = err,
+                prizeName = detectedPrizeName,
             ),
         )
     }
