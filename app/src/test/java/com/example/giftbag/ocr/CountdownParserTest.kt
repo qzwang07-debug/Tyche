@@ -15,6 +15,8 @@ class CountdownParserTest {
         assertEquals(155, CountdownParser.parse("02 : 35").first().seconds)
         assertEquals(155, CountdownParser.parse("02；35").first().seconds)
         assertEquals(352, CountdownParser.parse("4人 成功参与 / 05 : 52 后开奖").first().seconds)
+        assertEquals(352, CountdownParser.parse("17人 成功参与 /05:52后开奖").first().seconds)
+        assertEquals(352, CountdownParser.parse("17人 成功参与 / 05 . 52 后开奖").first().seconds)
         assertEquals(352, CountdownParser.parse("05 52 后开奖").first().seconds)
         assertEquals(352, CountdownParser.parse("05:52后开奖").first().seconds)
     }

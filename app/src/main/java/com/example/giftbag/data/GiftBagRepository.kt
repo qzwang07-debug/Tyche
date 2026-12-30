@@ -48,6 +48,7 @@ class GiftBagRepository private constructor(context: Context) {
         priority: Int = 5,
         leadSecondsOverride: Int? = null,
         lastPrizeName: String? = null,
+        loopPatrolEnabled: Boolean? = null,
     ): Room = synchronized(lock) {
         val saved = database.upsertRoom(
             id = id,
@@ -57,6 +58,7 @@ class GiftBagRepository private constructor(context: Context) {
             priority = priority,
             leadSecondsOverride = leadSecondsOverride,
             lastPrizeName = lastPrizeName,
+            loopPatrolEnabled = loopPatrolEnabled,
         )
         refresh()
         if (getSettings().expiredJumpToProfileEnabled && saved.hostSecUserId.isNullOrBlank()) {
@@ -72,6 +74,11 @@ class GiftBagRepository private constructor(context: Context) {
 
     fun setRoomEnabled(roomId: Long, enabled: Boolean) = synchronized(lock) {
         database.setRoomEnabled(roomId, enabled)
+        refresh()
+    }
+
+    fun setRoomLoopPatrolEnabled(roomId: Long, enabled: Boolean) = synchronized(lock) {
+        database.setRoomLoopPatrolEnabled(roomId, enabled)
         refresh()
     }
 

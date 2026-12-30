@@ -10,6 +10,7 @@ object SettingsStore {
     private const val KEY_LEAD_SECONDS = "lead_seconds"
     private const val KEY_NOTIFICATION_ENABLED = "notification_enabled"
     private const val KEY_FORCE_JUMP = "force_jump"
+    private const val KEY_LOOP_PATROL_ENABLED = "loop_patrol_enabled"
     private const val KEY_ALL_PAUSED = "all_paused"
     private const val KEY_THEME_MODE = "theme_mode"
     private const val KEY_POWER_SAVING_MODE = "power_saving_mode_enabled"
@@ -62,6 +63,7 @@ object SettingsStore {
             .putInt(KEY_LEAD_SECONDS, updated.defaultLeadSeconds)
             .putBoolean(KEY_NOTIFICATION_ENABLED, updated.notificationEnabled)
             .putBoolean(KEY_FORCE_JUMP, updated.forceJumpEnabled)
+            .putBoolean(KEY_LOOP_PATROL_ENABLED, updated.loopPatrolEnabled)
             .putBoolean(KEY_ALL_PAUSED, updated.allPaused)
             .putString(KEY_THEME_MODE, updated.themeMode.name)
             .putBoolean(KEY_POWER_SAVING_MODE, updated.powerSavingModeEnabled)
@@ -99,6 +101,7 @@ object SettingsStore {
     fun defaultLeadSeconds(context: Context): Int = readFromPrefs(context).defaultLeadSeconds
     fun notificationEnabled(context: Context): Boolean = readFromPrefs(context).notificationEnabled
     fun forceJumpEnabled(context: Context): Boolean = readFromPrefs(context).forceJumpEnabled
+    fun loopPatrolEnabled(context: Context): Boolean = readFromPrefs(context).loopPatrolEnabled
     fun allPaused(context: Context): Boolean = readFromPrefs(context).allPaused
     fun themeMode(context: Context): AppThemeMode = readFromPrefs(context).themeMode
     fun powerSavingModeEnabled(context: Context): Boolean = readFromPrefs(context).powerSavingModeEnabled
@@ -145,6 +148,7 @@ object SettingsStore {
             ),
             notificationEnabled = prefs.getBoolean(KEY_NOTIFICATION_ENABLED, true),
             forceJumpEnabled = prefs.getBoolean(KEY_FORCE_JUMP, false),
+            loopPatrolEnabled = prefs.getBoolean(KEY_LOOP_PATROL_ENABLED, false),
             allPaused = prefs.getBoolean(KEY_ALL_PAUSED, false),
             themeMode = themeMode,
             powerSavingModeEnabled = prefs.getBoolean(KEY_POWER_SAVING_MODE, false),

@@ -15,6 +15,7 @@ import com.example.giftbag.data.EventSource
 import com.example.giftbag.data.EventStatus
 import com.example.giftbag.data.GiftBagRepository
 import com.example.giftbag.data.ShareLinkParser
+import com.example.giftbag.patrol.LoopPatrolCoordinator
 import com.example.giftbag.scheduler.GiftScheduler
 import com.example.giftbag.ui.components.formatSecondsMMSS
 
@@ -156,6 +157,7 @@ class ClipboardBridgeActivity : ComponentActivity() {
             status = EventStatus.SCHEDULED,
             prizeName = pending.prizeName,
         )
+        LoopPatrolCoordinator.notifyRoomManuallyCaptured(this, room.id)
         GiftScheduler.scheduleNext(this)
 
         MonitorSessionBus.update(

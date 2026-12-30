@@ -66,6 +66,10 @@ import com.example.giftbag.data.RoomWithEvent
 import com.example.giftbag.data.SettingsStore
 import com.example.giftbag.launcher.DouyinLauncher
 import com.example.giftbag.launcher.LaunchResult
+import com.example.giftbag.patrol.AfkPatrolPausePolicy
+import com.example.giftbag.patrol.LoopPatrolCoordinator
+import com.example.giftbag.patrol.PatrolPhase
+import com.example.giftbag.patrol.PatrolUiState
 import com.example.giftbag.scheduler.GiftAlarmReceiver
 import com.example.giftbag.scheduler.GiftQueuePlanner
 import com.example.giftbag.scheduler.JumpProtectionStore
@@ -77,6 +81,9 @@ import com.example.giftbag.ui.screens.QueueRowState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -151,6 +158,11 @@ class FloatingTriggerService : Service() {
     private var afkAutoLockArmed: Boolean = false
     private var afkLatestDrawElapsedMs: Long = 0L
     private var afkLockPending: Boolean = false
+    private var afkAutoSuppressedForLoopSession: Boolean = false
+    private var afkAutoOpenLastCheckElapsedMs: Long = 0L
+
+    @Volatile
+    private var afkPatrolWindowOverrideActive: Boolean = false
     private var afkPeekVisible: Boolean = false
     private var afkPeekIndex: Int = 0
     private val afkClockFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
@@ -167,12 +179,50 @@ class FloatingTriggerService : Service() {
     private val smoothOutInterpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
     private val toastSwipeOutInterpolator = PathInterpolator(0.32f, 0.72f, 0f, 1f)
 
+    private data class PatrolScheduleKey(
+        val enabled: Boolean,
+        val phase: PatrolPhase,
+        val activeRoomId: Long?,
+        val pendingCount: Int,
+        val hibernatedCount: Int,
+        val waitingForTier1Gap: Boolean,
+        val needsAfkTransparentWatch: Boolean,
+        val hasActivePatrolWork: Boolean,
+    )
+
+    private fun PatrolUiState.toScheduleKey(): PatrolScheduleKey = PatrolScheduleKey(
+        enabled = enabled,
+        phase = phase,
+        activeRoomId = activeRoomId,
+        pendingCount = pendingCount,
+        hibernatedCount = hibernatedCount,
+        waitingForTier1Gap = waitingForTier1Gap,
+        needsAfkTransparentWatch = needsAfkTransparentWatch,
+        hasActivePatrolWork = hasActivePatrolWork,
+    )
+
     private var currentState: MonitorSessionState = MonitorSessionState.Idle
     private var currentRooms: List<RoomWithEvent> = emptyList()
     private var currentSettings: AppSettings = AppSettings()
+    private var currentPatrolState: PatrolUiState = PatrolUiState()
+    private var lastScheduledPatrolKey: PatrolScheduleKey? = null
+    private var inTickerRun: Boolean = false
     private var sortedQueue: List<QueueDisplayItem> = emptyList()
     private var lastAppliedDarkTheme: Boolean? = null
     private var lastAppliedPowerSaving: Boolean? = null
+
+    private var patrolCapsuleDialog: Dialog? = null
+    private var patrolDotDrawable: GradientDrawable? = null
+    private var patrolRoomTv: TextView? = null
+    private var patrolTimerTv: TextView? = null
+    private var patrolStatusTv: TextView? = null
+    private var patrolNextBtn: TextView? = null
+    private var patrolPauseBtn: TextView? = null
+    private var patrolCapsuleLastDark: Boolean? = null
+    private var patrolCapsuleLastPowerSaving: Boolean? = null
+    private var patrolCapsuleY: Int = -1
+    private var patrolCapsuleHeightPx: Int = 0
+    private var patrolCapsuleWidthPx: Int = 0
 
     private val autoHideRunnable = Runnable {
         if (canAutoTuck()) {
@@ -182,96 +232,121 @@ class FloatingTriggerService : Service() {
 
     private val tickerRunnable = object : Runnable {
         override fun run() {
+            handler.removeCallbacks(this)
             val nowElapsed = SystemClock.elapsedRealtime()
             val nowWall = System.currentTimeMillis()
             val state = currentState
-            val powerSaving = currentSettings.powerSavingModeEnabled
-            val inAfk = afkOverlayRoot != null
 
             if (state is MonitorSessionState.QuickSaved && nowElapsed - state.savedAtElapsedMs >= 3500L) {
                 MonitorSessionBus.clearSession()
                 return
             }
 
-            // Skip unnecessary orb/sub-orb redraws while pure-black AFK overlay hides the orb
-            if (!inAfk || afkPeekVisible) {
-                recomputeQueueAndRender(nowElapsed, nowWall, forceRoomListRefresh = false)
-            } else {
-                sortedQueue = QueueDisplayHelper.buildSortedItems(
-                    rooms = currentRooms,
-                    defaultLeadSeconds = currentSettings.defaultLeadSeconds,
-                    allPaused = currentSettings.allPaused,
-                    nowElapsed = nowElapsed,
-                    nowWall = nowWall,
-                )
-            }
+            inTickerRun = true
+            val nextDelay: Long = try {
+                val powerSaving = currentSettings.powerSavingModeEnabled
+                val inAfk = afkOverlayRoot != null
 
-            // In-process millisecond-accurate backup trigger + exact next due delay calculation
-            var nextDueTriggerDelayMs: Long? = null
-            val hasSchedulableRooms = currentRooms.any { entry ->
-                entry.room.enabled &&
-                    !entry.room.linkExpired &&
-                    (entry.event?.status == EventStatus.SCHEDULED || entry.event?.status == EventStatus.RELAY_PENDING)
-            }
-            if (!currentSettings.allPaused &&
-                (currentSettings.notificationEnabled || currentSettings.forceJumpEnabled) &&
-                hasSchedulableRooms
-            ) {
-                val protectedUntil = JumpProtectionStore
-                    .getActiveProtection(this@FloatingTriggerService, nowElapsed, nowWall)
-                    ?.protectedUntilElapsedMs ?: 0L
-                val planned = GiftQueuePlanner.planQueue(
-                    rooms = currentRooms,
-                    settings = currentSettings,
-                    nowElapsed = nowElapsed,
-                    nowWall = nowWall,
-                    activeProtectedUntilElapsed = protectedUntil,
-                )
-                val hasDue = planned.any { it.alarmAtElapsed <= nowElapsed }
-                if (hasDue) {
-                    GiftAlarmReceiver.triggerDueAlarms(
-                        context = this@FloatingTriggerService,
-                        source = "floating_ticker",
-                        toleranceMs = 0L,
+                // Skip unnecessary orb/sub-orb redraws while pure-black AFK overlay hides the orb
+                if (!inAfk || afkPeekVisible) {
+                    recomputeQueueAndRender(nowElapsed, nowWall, forceRoomListRefresh = false)
+                } else {
+                    sortedQueue = QueueDisplayHelper.buildSortedItems(
+                        rooms = currentRooms,
+                        defaultLeadSeconds = currentSettings.defaultLeadSeconds,
+                        allPaused = currentSettings.allPaused,
+                        nowElapsed = nowElapsed,
+                        nowWall = nowWall,
                     )
                 }
-                val nextFuture = planned.firstOrNull { it.alarmAtElapsed > nowElapsed }
-                nextDueTriggerDelayMs = when {
-                    hasDue -> FloatingTickerPolicy.MIN_EVENT_WAKE_MS
-                    nextFuture != null -> (nextFuture.alarmAtElapsed - nowElapsed + 40L).coerceAtLeast(40L)
-                    else -> null
+
+                // In-process millisecond-accurate backup trigger + exact next due delay calculation
+                var nextDueTriggerDelayMs: Long? = null
+                val hasSchedulableRooms = currentRooms.any { entry ->
+                    entry.room.enabled &&
+                        !entry.room.linkExpired &&
+                        (entry.event?.status == EventStatus.SCHEDULED || entry.event?.status == EventStatus.RELAY_PENDING)
                 }
-            }
-
-            val fastest = sortedQueue.firstOrNull {
-                it.rowState == QueueRowState.ACTIVE_SCHEDULED || it.rowState == QueueRowState.PAUSED
-            }
-            var afkRemainingUntilLockMs: Long? = null
-            if (inAfk) {
-                afkRemainingUntilLockMs = evaluateAfkAutoLock(nowElapsed, nowWall)
-                if (afkPeekVisible) {
-                    updateAfkHudContent(nowElapsed, nowWall)
+                if (!currentSettings.allPaused &&
+                    (currentSettings.notificationEnabled || currentSettings.forceJumpEnabled) &&
+                    hasSchedulableRooms
+                ) {
+                    val protectedUntil = JumpProtectionStore
+                        .getActiveProtection(this@FloatingTriggerService, nowElapsed, nowWall)
+                        ?.protectedUntilElapsedMs ?: 0L
+                    val planned = GiftQueuePlanner.planQueue(
+                        rooms = currentRooms,
+                        settings = currentSettings,
+                        nowElapsed = nowElapsed,
+                        nowWall = nowWall,
+                        activeProtectedUntilElapsed = protectedUntil,
+                    )
+                    val hasDue = planned.any { it.alarmAtElapsed <= nowElapsed }
+                    if (hasDue) {
+                        GiftAlarmReceiver.triggerDueAlarms(
+                            context = this@FloatingTriggerService,
+                            source = "floating_ticker",
+                            toleranceMs = 0L,
+                        )
+                    }
+                    val nextFuture = planned.firstOrNull { it.alarmAtElapsed > nowElapsed }
+                    nextDueTriggerDelayMs = when {
+                        hasDue -> FloatingTickerPolicy.MIN_EVENT_WAKE_MS
+                        nextFuture != null -> (nextFuture.alarmAtElapsed - nowElapsed + 40L).coerceAtLeast(40L)
+                        else -> null
+                    }
                 }
+
+                // Run Loop Patrol coordinator BEFORE AFK auto-lock so newly settled loop rooms
+                // seamlessly enter the patrol queue without a 1-tick auto-lock race!
+                val patrolState = LoopPatrolCoordinator.onTick(this@FloatingTriggerService)
+                currentPatrolState = patrolState
+                lastScheduledPatrolKey = patrolState.toScheduleKey()
+                syncPatrolCapsuleUi()
+                syncLoopPatrolAfkOverlay(nowElapsed)
+
+                val nextPatrolWakeDelayMs = computeNextPatrolWakeDelayMs(
+                    rooms = currentRooms,
+                    settings = currentSettings,
+                    patrolState = patrolState,
+                    nowElapsed = nowElapsed,
+                    nowWall = nowWall,
+                )
+
+                val fastest = sortedQueue.firstOrNull {
+                    it.rowState == QueueRowState.ACTIVE_SCHEDULED || it.rowState == QueueRowState.PAUSED
+                }
+                var afkRemainingUntilLockMs: Long? = null
+                if (inAfk) {
+                    afkRemainingUntilLockMs = evaluateAfkAutoLock(nowElapsed, nowWall, patrolState.hasActivePatrolWork)
+                    if (afkPeekVisible) {
+                        updateAfkHudContent(nowElapsed, nowWall)
+                    }
+                }
+
+                val hasTransient = state is MonitorSessionState.WaitingManualLink ||
+                    state is MonitorSessionState.Scanning ||
+                    state is MonitorSessionState.AutoFetchingLink ||
+                    state is MonitorSessionState.QuickSaved
+
+                FloatingTickerPolicy.computeNextDelayMs(
+                    powerSavingMode = powerSaving,
+                    afkOverlayActive = inAfk,
+                    afkPeekVisible = afkPeekVisible,
+                    afkAutoLockPending = afkLockPending,
+                    afkRemainingUntilLockMs = afkRemainingUntilLockMs,
+                    isEdgeTucked = isEdgeTucked,
+                    hasActiveCountdown = fastest != null,
+                    fastestRemainingMs = fastest?.remainingMillis,
+                    nextDueTriggerDelayMs = nextDueTriggerDelayMs,
+                    hasTransientSession = hasTransient,
+                    isRoomListOrSubOrbOpen = roomListDialog != null || subOrbOverlayRoot != null,
+                    hasActivePatrol = patrolState.hasActivePatrolWork,
+                    nextPatrolWakeDelayMs = nextPatrolWakeDelayMs,
+                )
+            } finally {
+                inTickerRun = false
             }
-
-            val hasTransient = state is MonitorSessionState.WaitingManualLink ||
-                state is MonitorSessionState.Scanning ||
-                state is MonitorSessionState.AutoFetchingLink ||
-                state is MonitorSessionState.QuickSaved
-
-            val nextDelay = FloatingTickerPolicy.computeNextDelayMs(
-                powerSavingMode = powerSaving,
-                afkOverlayActive = inAfk,
-                afkPeekVisible = afkPeekVisible,
-                afkAutoLockPending = afkLockPending,
-                afkRemainingUntilLockMs = afkRemainingUntilLockMs,
-                isEdgeTucked = isEdgeTucked,
-                hasActiveCountdown = fastest != null,
-                fastestRemainingMs = fastest?.remainingMillis,
-                nextDueTriggerDelayMs = nextDueTriggerDelayMs,
-                hasTransientSession = hasTransient,
-                isRoomListOrSubOrbOpen = roomListDialog != null || subOrbOverlayRoot != null,
-            )
             if (nextDelay > 0L) {
                 handler.postDelayed(this, nextDelay)
             }
@@ -284,6 +359,7 @@ class FloatingTriggerService : Service() {
             stopSelf()
             return
         }
+        activeInstance = this
         windowManager = getSystemService(WindowManager::class.java)
         val repo = GiftBagRepository.getInstance(this)
         repo.applyDailyAutoExpireIfNeeded()
@@ -298,6 +374,27 @@ class FloatingTriggerService : Service() {
             recomputeQueueAndRender(SystemClock.elapsedRealtime(), System.currentTimeMillis(), forceRoomListRefresh = true)
             restartTicker()
             scheduleAutoHide()
+        } else if (currentSettings.loopPatrolEnabled) {
+            restartTicker()
+        }
+
+        serviceScope.launch {
+            LoopPatrolCoordinator.state.collectLatest { patrol ->
+                val newKey = patrol.toScheduleKey()
+                val structuralChange = newKey != lastScheduledPatrolKey
+                currentPatrolState = patrol
+                lastScheduledPatrolKey = newKey
+                syncPatrolCapsuleUi()
+                syncLoopPatrolAfkOverlay(SystemClock.elapsedRealtime())
+                if (afkOverlayRoot != null && afkPeekVisible) {
+                    updateAfkHudContent(SystemClock.elapsedRealtime(), System.currentTimeMillis())
+                }
+                // Only restart ticker on structural/phase transitions outside tickerRunnable so
+                // waitRemainingMs updates from tickerRunnable NEVER cause a 0ms main-thread spin!
+                if (structuralChange && !inTickerRun) {
+                    restartTicker()
+                }
+            }
         }
 
         serviceScope.launch {
@@ -313,22 +410,33 @@ class FloatingTriggerService : Service() {
                     wakeOrbFromEdge(animate = true)
                 }
                 recomputeQueueAndRender(SystemClock.elapsedRealtime(), System.currentTimeMillis(), forceRoomListRefresh = false)
-                restartTicker()
+                if (!inTickerRun) restartTicker()
             }
         }
         serviceScope.launch {
             repo.roomsFlow.collectLatest { rooms ->
                 currentRooms = rooms
                 recomputeQueueAndRender(SystemClock.elapsedRealtime(), System.currentTimeMillis(), forceRoomListRefresh = true)
-                restartTicker()
+                if (!inTickerRun) restartTicker()
             }
         }
         serviceScope.launch {
             repo.settingsFlow.collectLatest { settings ->
                 val prevAutoHide = currentSettings.floatingOrbConfig.autoHideOption
+                val prevLoopEnabled = currentSettings.loopPatrolEnabled
                 currentSettings = settings
+                if (!settings.loopPatrolEnabled || (settings.loopPatrolEnabled && !prevLoopEnabled)) {
+                    afkAutoSuppressedForLoopSession = false
+                }
+                maybeAutoEnterAfkForLoopPatrol(SystemClock.elapsedRealtime())
                 val darkNow = isDarkOverlay()
                 val powerSavingNow = settings.powerSavingModeEnabled
+                if (settings.floatingTriggerEnabled && orbDialog == null) {
+                    buildAndAttachOrb()
+                    scheduleAutoHide()
+                } else if (!settings.floatingTriggerEnabled && orbDialog != null) {
+                    detachOrbOnly()
+                }
                 if (darkNow != lastAppliedDarkTheme || powerSavingNow != lastAppliedPowerSaving) {
                     lastAppliedDarkTheme = darkNow
                     lastAppliedPowerSaving = powerSavingNow
@@ -338,12 +446,24 @@ class FloatingTriggerService : Service() {
                         dismissRoomListGlassOverlay(scheduleHide = false)
                         showRoomListGlassOverlay()
                     }
+                    if (patrolCapsuleDialog != null) {
+                        dismissPatrolCapsule()
+                        syncPatrolCapsuleUi()
+                    }
                 }
                 if (settings.floatingOrbConfig.autoHideOption != prevAutoHide) {
                     scheduleAutoHide()
                 }
                 recomputeQueueAndRender(SystemClock.elapsedRealtime(), System.currentTimeMillis(), forceRoomListRefresh = true)
-                restartTicker()
+                if (!inTickerRun) restartTicker()
+                if (!settings.floatingTriggerEnabled &&
+                    !settings.loopPatrolEnabled &&
+                    alertBannerDialog == null &&
+                    roiOverlayContainer == null &&
+                    afkOverlayRoot == null
+                ) {
+                    stopSelf()
+                }
             }
         }
     }
@@ -357,6 +477,10 @@ class FloatingTriggerService : Service() {
             if (roomListDialog != null) {
                 dismissRoomListGlassOverlay(scheduleHide = false)
                 showRoomListGlassOverlay()
+            }
+            if (patrolCapsuleDialog != null) {
+                dismissPatrolCapsule()
+                syncPatrolCapsuleUi()
             }
         }
     }
@@ -372,6 +496,9 @@ class FloatingTriggerService : Service() {
             }
             ACTION_REASSERT_AFK -> {
                 handler.post { scheduleAfkReassertBurst() }
+            }
+            ACTION_PATROL_STATE_CHANGED -> {
+                handler.post { applyPatrolStateFromExternal() }
             }
             ACTION_SHOW_ALERT_BANNER -> {
                 val title = intent.getStringExtra(EXTRA_ALERT_TITLE).orEmpty()
@@ -391,10 +518,52 @@ class FloatingTriggerService : Service() {
                     )
                     restartTicker()
                     scheduleAutoHide()
+                } else if (currentSettings.loopPatrolEnabled) {
+                    restartTicker()
                 }
             }
         }
-        return if (currentSettings.floatingTriggerEnabled) START_STICKY else START_NOT_STICKY
+        return if (currentSettings.floatingTriggerEnabled || currentSettings.loopPatrolEnabled) {
+            START_STICKY
+        } else {
+            START_NOT_STICKY
+        }
+    }
+
+    private fun applyPatrolStateFromExternal() {
+        val patrol = LoopPatrolCoordinator.state.value
+        currentPatrolState = patrol
+        lastScheduledPatrolKey = patrol.toScheduleKey()
+        syncPatrolCapsuleUi()
+        syncLoopPatrolAfkOverlay(SystemClock.elapsedRealtime())
+        if (!inTickerRun) restartTicker()
+    }
+
+    /**
+     * During active loop patrol / auto-participation phases, remove the pure-black AFK window entirely
+     * so screenshots and gesture taps run directly against Douyin with zero brightness/overlay flicker.
+     * Re-engages AFK via [maybeAutoEnterAfkForLoopPatrol] once patrol returns to idle/paused.
+     * Must be called on main thread.
+     */
+    private fun syncLoopPatrolAfkOverlay(nowElapsed: Long) {
+        val pauseForPatrol = AfkPatrolPausePolicy.shouldPauseForActivePatrol(
+            loopPatrolEnabled = currentSettings.loopPatrolEnabled,
+            phase = currentPatrolState.phase,
+            activeRoomId = currentPatrolState.activeRoomId,
+        )
+        if (pauseForPatrol) {
+            if (afkOverlayRoot != null) {
+                dismissAfkOverlay(restoreOrb = false)
+                android.util.Log.i(
+                    "TychePatrol",
+                    "AFK black overlay paused during active patrol participation room=${currentPatrolState.activeRoomId}",
+                )
+            }
+            syncPatrolCapsuleUi()
+            return
+        }
+        syncAfkOverlayTransparency()
+        maybeAutoEnterAfkForLoopPatrol(nowElapsed)
     }
 
     private fun isDarkOverlay(): Boolean = when (currentSettings.themeMode) {
@@ -1919,6 +2088,7 @@ class FloatingTriggerService : Service() {
         if (roiOverlayContainer != null || !Settings.canDrawOverlays(this)) return
         dismissSubOrbMenu(scheduleHide = false)
         dismissRoomListGlassOverlay(scheduleHide = false)
+        dismissPatrolCapsule()
         cancelAutoHide()
         val wm = windowManager ?: return
         setOrbVisible(false)
@@ -2050,6 +2220,7 @@ class FloatingTriggerService : Service() {
         }
         roiOverlayContainer = null
         setOrbVisible(true)
+        syncPatrolCapsuleUi()
         scheduleAutoHide()
     }
 
@@ -2067,7 +2238,45 @@ class FloatingTriggerService : Service() {
             it.copy(floatingTriggerEnabled = false)
         }
         Toast.makeText(this, "已关闭悬浮球", Toast.LENGTH_SHORT).show()
-        stopSelf()
+        if (!currentSettings.loopPatrolEnabled) {
+            stopSelf()
+        } else {
+            detachOrbOnly()
+        }
+    }
+
+    private fun detachOrbOnly() {
+        cancelAutoHide()
+        edgeAnimator?.cancel()
+        spinAnimator?.cancel()
+        hideGesturePreview()
+        dismissSubOrbMenu(scheduleHide = false)
+        dismissRoomListGlassOverlay(scheduleHide = false)
+        orbDialog?.let { dlg -> runCatching { dlg.dismiss() } }
+        orbDialog = null
+        orbView = null
+    }
+
+    /** Loop patrol default-enables OLED AFK pure-black mode while Douyin is foreground (no extra switch). */
+    private fun maybeAutoEnterAfkForLoopPatrol(nowElapsed: Long) {
+        if (AfkPatrolPausePolicy.shouldPauseForActivePatrol(
+                currentSettings.loopPatrolEnabled,
+                currentPatrolState.phase,
+                currentPatrolState.activeRoomId,
+            )
+        ) {
+            return
+        }
+        if (!currentSettings.loopPatrolEnabled || afkOverlayRoot != null || afkAutoSuppressedForLoopSession) return
+        if (nowElapsed - afkAutoOpenLastCheckElapsedMs < 2_000L) return
+        afkAutoOpenLastCheckElapsedMs = nowElapsed
+        if (!Settings.canDrawOverlays(this)) return
+        val a11y = GiftAccessibilityService.instance ?: return
+        val inLiveRoom = runCatching { a11y.isDouyinLiveRoomOnScreen() }.getOrDefault(false)
+        if (inLiveRoom) {
+            android.util.Log.i("TychePatrol", "AFK black overlay auto-entered for loop patrol")
+            showAfkBlackScreenOverlay()
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -2075,6 +2284,7 @@ class FloatingTriggerService : Service() {
         if (afkOverlayRoot != null || !Settings.canDrawOverlays(this)) return
         dismissSubOrbMenu(scheduleHide = false, animate = false)
         dismissRoomListGlassOverlay(scheduleHide = false)
+        dismissPatrolCapsule()
         dismissAlertBanner(DismissMode.IMMEDIATE, showNext = false)
         cancelAutoHide()
 
@@ -2089,6 +2299,7 @@ class FloatingTriggerService : Service() {
             rooms = currentRooms,
             nowElapsed = nowElapsed,
             nowWall = nowWall,
+            hasActivePatrolWork = currentPatrolState.hasActivePatrolWork,
         )
         afkAutoLockArmed = initEval.armed
         afkLatestDrawElapsedMs = if (initEval.latestFinishElapsedMs > AfkAutoLockPolicy.POST_DRAW_LOCK_BUFFER_MS) {
@@ -2193,6 +2404,7 @@ class FloatingTriggerService : Service() {
                         draggingUp = true
                         handler.removeCallbacks(afkFadeOutRunnable)
                         afkPeekVisible = true
+                        syncAfkOverlayTransparency()
                         updateAfkHudContent(SystemClock.elapsedRealtime(), System.currentTimeMillis())
                         hudContainer.animate().cancel()
                         unlockHintTv.animate().cancel()
@@ -2213,6 +2425,8 @@ class FloatingTriggerService : Service() {
                     val dx = abs(event.rawX - downX)
                     if (draggingUp && dy >= unlockThresholdPx && dy > dx * 1.15f) {
                         view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        // Manual unlock: don't immediately re-cover the user's screen for this loop session.
+                        afkAutoSuppressedForLoopSession = true
                         dismissAfkOverlay(restoreOrb = true)
                     } else if (!draggingUp && abs(dy) <= tapSlopPx && dx <= tapSlopPx) {
                         peekAfkHud(durationMs = AFK_PEEK_DURATION_MS)
@@ -2239,11 +2453,12 @@ class FloatingTriggerService : Service() {
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                 WindowManager.LayoutParams.FLAG_FULLSCREEN or
                 WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
-            PixelFormat.OPAQUE,
+            PixelFormat.TRANSLUCENT,
         ).apply {
             screenBrightness = 0.001f
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -2302,6 +2517,7 @@ class FloatingTriggerService : Service() {
         val hud = afkHudContainer ?: return
         val hint = afkUnlockHintTv ?: return
         afkPeekVisible = true
+        syncAfkOverlayTransparency()
 
         // Gently shift peek position each time so even repeated taps never illuminate the same pixels
         val offsets = arrayOf(
@@ -2350,15 +2566,34 @@ class FloatingTriggerService : Service() {
             afkHudContainer?.animate()?.alpha(0f)?.setDuration(360L)?.start()
             afkUnlockHintTv?.animate()?.alpha(0f)?.setDuration(360L)?.start()
         }
-        if (wasPeeking) restartTicker()
+        if (wasPeeking) {
+            syncAfkOverlayTransparency()
+            restartTicker()
+        }
     }
 
     private fun updateAfkHudContent(nowElapsed: Long, nowWall: Long) {
         afkClockTv?.text = afkClockFormat.format(Date(nowWall))
+        val patrol = currentPatrolState
         val fastest = sortedQueue.firstOrNull { QueueDisplayHelper.isActiveCountdown(it.rowState) }
+
+        if (patrol.phase == PatrolPhase.BADGE_DETECTED && !patrol.activeRoomName.isNullOrBlank()) {
+            afkStatusTv?.text = "自动参与中 · ${patrol.activeRoomName}"
+            afkSubStatusTv?.text = "黑屏自动点开福袋并一键发表评论"
+            return
+        }
+
         if (fastest != null) {
             val sec = ((fastest.remainingMillis + 999L) / 1000L).toInt().coerceAtLeast(0)
             afkStatusTv?.text = "${formatSecondsMMSS(sec)} · ${fastest.entry.room.name}"
+        } else if (patrol.hasActivePatrolWork) {
+            val roomLabel = patrol.activeRoomName ?: "循环队列"
+            val secLeft = ((patrol.waitRemainingMs + 999L) / 1000L).toInt().coerceAtLeast(0)
+            afkStatusTv?.text = if (patrol.activeRoomId != null && secLeft > 0) {
+                "循环巡检中 · $roomLabel (${secLeft}s)"
+            } else {
+                "循环巡检待命中 · 排队 ${patrol.pendingCount} 间"
+            }
         } else if (afkAutoLockArmed) {
             val eval = AfkAutoLockPolicy.evaluate(
                 wasArmed = afkAutoLockArmed,
@@ -2366,27 +2601,36 @@ class FloatingTriggerService : Service() {
                 rooms = currentRooms,
                 nowElapsed = nowElapsed,
                 nowWall = nowWall,
+                hasActivePatrolWork = patrol.hasActivePatrolWork,
             )
             val secLeft = ((eval.remainingUntilLockMs + 999L) / 1000L).toInt().coerceAtLeast(0)
             afkStatusTv?.text = if (secLeft > 0) "开奖结算中 · ${secLeft}s 后自动锁屏" else "全部福袋已结束，即将锁屏"
         } else {
             afkStatusTv?.text = "防烧屏纯黑挂机中 · 轻点预览"
         }
-        afkSubStatusTv?.text = if (afkAutoLockArmed) {
-            "支持黑屏自动跳转 · 全部结束后 6 秒自动锁屏"
-        } else {
-            "支持黑屏静默运行 · 3 秒后回归纯黑"
+        afkSubStatusTv?.text = when {
+            patrol.hasActivePatrolWork -> "黑屏自动参与新福袋 · 循环开启期间保持黑屏运行"
+            afkAutoLockArmed -> "支持黑屏自动跳转 · 全部结束后 2 秒自动锁屏"
+            else -> "支持黑屏静默运行 · 3 秒后回归纯黑"
         }
     }
 
-    private fun evaluateAfkAutoLock(nowElapsed: Long, nowWall: Long): Long? {
+    private fun evaluateAfkAutoLock(
+        nowElapsed: Long,
+        nowWall: Long,
+        hasActivePatrolWork: Boolean,
+    ): Long? {
         if (afkOverlayRoot == null || afkLockPending) return null
+        // Loop auto-participation must stay unlocked underneath the AFK pure-black overlay
+        // instead of locking the physical screen when a queue gap occurs.
+        if (currentSettings.loopPatrolEnabled) return null
         val eval = AfkAutoLockPolicy.evaluate(
             wasArmed = afkAutoLockArmed,
             previousLatestDrawElapsed = afkLatestDrawElapsedMs,
             rooms = currentRooms,
             nowElapsed = nowElapsed,
             nowWall = nowWall,
+            hasActivePatrolWork = hasActivePatrolWork,
         )
         afkAutoLockArmed = eval.armed
         if (eval.latestFinishElapsedMs > AfkAutoLockPolicy.POST_DRAW_LOCK_BUFFER_MS) {
@@ -2394,6 +2638,8 @@ class FloatingTriggerService : Service() {
         }
         if (eval.shouldLockNow) {
             afkLockPending = true
+            isAfkTransparentForPatrol = false
+            afkOverlayRoot?.setBackgroundColor(Color.BLACK)
             fadeAfkHudOut()
             // Lock screen FIRST while pure-black overlay is still covering Douyin -> ZERO bright flash!
             val locked = GiftAccessibilityService.instance?.lockScreenNow() == true
@@ -2412,7 +2658,177 @@ class FloatingTriggerService : Service() {
             }
             return null
         }
-        return if (eval.armed && eval.remainingUntilLockMs > 0L) eval.remainingUntilLockMs else null
+        return if (eval.armed && !hasActivePatrolWork && eval.remainingUntilLockMs > 0L) eval.remainingUntilLockMs else null
+    }
+
+    /**
+     * Cooperates with OLED AFK mode during 60s patrol windows (Q7):
+     * - When Accessibility tree cannot read Douyin's outer gift-bag badge directly, temporarily
+     *   switches the AFK overlay to transparent anti-touch mode while keeping screenBrightness = 0.001f
+     *   so AccessibilityService.takeScreenshot() sees real Douyin frames instead of black pixels.
+     * - Immediately restores 100% pure Color.BLACK as soon as no OCR patrol watch is active!
+     */
+    private fun syncAfkOverlayTransparency() {
+        if (afkPatrolWindowOverrideActive) return
+        val root = afkOverlayRoot
+        if (root == null) {
+            isAfkTransparentForPatrol = false
+            return
+        }
+        val wantTransparent = !afkLockPending && !afkPeekVisible && currentPatrolState.needsAfkTransparentWatch
+        if (wantTransparent == isAfkTransparentForPatrol) return
+        isAfkTransparentForPatrol = wantTransparent
+        root.setBackgroundColor(if (wantTransparent) Color.TRANSPARENT else Color.BLACK)
+        afkOverlayParams?.let { params ->
+            params.screenBrightness = 0.001f
+            runCatching { windowManager?.updateViewLayout(root, params) }
+        }
+    }
+
+    private val afkPatrolOverrideLock = Any()
+
+    private class AfkOverlayOverrideSession(
+        val root: FrameLayout,
+        val params: WindowManager.LayoutParams,
+        val touchPassThrough: Boolean,
+    ) {
+        val cancelled = AtomicBoolean(false)
+        val applied = AtomicBoolean(false)
+    }
+
+    /** Main-thread only: applies desired AFK background from live state, keeping brightness at 0.001f. */
+    private fun applyAfkOverlayDesiredPresentationOnMain(root: FrameLayout, params: WindowManager.LayoutParams) {
+        val wm = windowManager ?: return
+        val wantTransparent = !afkLockPending && !afkPeekVisible && currentPatrolState.needsAfkTransparentWatch
+        root.setBackgroundColor(if (wantTransparent) Color.TRANSPARENT else Color.BLACK)
+        isAfkTransparentForPatrol = wantTransparent
+        params.screenBrightness = 0.001f
+        runCatching { wm.updateViewLayout(root, params) }
+    }
+
+    private fun applyPatrolOverrideOnMain(
+        session: AfkOverlayOverrideSession,
+        transparentBackground: Boolean?,
+    ): Boolean {
+        val root = session.root
+        val params = session.params
+        val wm = windowManager
+        if (session.cancelled.get() || !isAfkActive || afkLockPending || wm == null ||
+            afkOverlayRoot !== root || afkOverlayParams !== params
+        ) {
+            return false
+        }
+        afkPatrolWindowOverrideActive = true
+        if (transparentBackground != null) {
+            root.setBackgroundColor(if (transparentBackground) Color.TRANSPARENT else Color.BLACK)
+            isAfkTransparentForPatrol = transparentBackground
+        }
+        if (session.touchPassThrough) {
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        params.screenBrightness = 0.001f
+        val ok = runCatching {
+            wm.updateViewLayout(root, params)
+            true
+        }.getOrDefault(false)
+        if (!ok) {
+            afkPatrolWindowOverrideActive = false
+        }
+        session.applied.set(ok)
+        return ok
+    }
+
+    private fun restorePatrolOverrideOnMain(session: AfkOverlayOverrideSession) {
+        afkPatrolWindowOverrideActive = false
+        if (afkOverlayRoot === session.root && afkOverlayParams === session.params) {
+            // Remove ONLY the bit we added; never restore a stale flags snapshot.
+            session.params.flags = session.params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            applyAfkOverlayDesiredPresentationOnMain(session.root, session.params)
+        } else {
+            isAfkTransparentForPatrol = false
+        }
+    }
+
+    private fun <T> runWithAfkOverlayOverride(
+        transparentBackground: Boolean?,
+        touchPassThrough: Boolean,
+        settleMs: Long,
+        fallback: () -> T,
+        block: () -> T,
+    ): T {
+        // Fast path without touching main thread: no AFK overlay present to intercept touch or pixels.
+        if (!isAfkActive || afkOverlayRoot == null) return block()
+
+        // Serialize overrides so capture and touch-pass-through sessions never interleave.
+        return synchronized(afkPatrolOverrideLock) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                val session = AfkOverlayOverrideSession(
+                    afkOverlayRoot ?: return@synchronized fallback(),
+                    afkOverlayParams ?: return@synchronized fallback(),
+                    touchPassThrough,
+                )
+                if (!applyPatrolOverrideOnMain(session, transparentBackground)) return@synchronized fallback()
+                try {
+                    return@synchronized block()
+                } finally {
+                    restorePatrolOverrideOnMain(session)
+                }
+            }
+
+            val session = AfkOverlayOverrideSession(
+                afkOverlayRoot ?: return@synchronized fallback(),
+                afkOverlayParams ?: return@synchronized fallback(),
+                touchPassThrough,
+            )
+            val applyLatch = CountDownLatch(1)
+            handler.post {
+                try {
+                    applyPatrolOverrideOnMain(session, transparentBackground)
+                } finally {
+                    applyLatch.countDown()
+                }
+            }
+            val appliedInTime = runCatching {
+                applyLatch.await(600L, TimeUnit.MILLISECONDS)
+            }.getOrDefault(false) && session.applied.get()
+
+            if (!appliedInTime) {
+                // Prevent a delayed main-thread runnable from applying after we gave up.
+                session.cancelled.set(true)
+                return@synchronized fallback()
+            }
+
+            try {
+                if (settleMs > 0L) Thread.sleep(settleMs)
+                // Bail out before side effects if the overlay was dismissed/replaced while settling.
+                val stillCurrent = runCatching {
+                    val checkLatch = CountDownLatch(1)
+                    var current = false
+                    handler.post {
+                        try {
+                            current = isAfkActive && !afkLockPending &&
+                                afkOverlayRoot === session.root && afkOverlayParams === session.params
+                        } finally {
+                            checkLatch.countDown()
+                        }
+                    }
+                    checkLatch.await(300L, TimeUnit.MILLISECONDS) && current
+                }.getOrDefault(false)
+                if (!stillCurrent) return@synchronized fallback()
+                return@synchronized block()
+            } finally {
+                val restoredLatch = CountDownLatch(1)
+                handler.post {
+                    try {
+                        restorePatrolOverrideOnMain(session)
+                    } finally {
+                        restoredLatch.countDown()
+                    }
+                }
+                // If Service is destroying, onDestroy removes callbacks; timeout keeps worker bounded.
+                runCatching { restoredLatch.await(800L, TimeUnit.MILLISECONDS) }
+            }
+        }
     }
 
     private fun dismissAfkOverlay(restoreOrb: Boolean) {
@@ -2423,7 +2839,9 @@ class FloatingTriggerService : Service() {
         afkAutoLockArmed = false
         afkLatestDrawElapsedMs = 0L
         afkLockPending = false
+        afkPatrolWindowOverrideActive = false
         isAfkActive = false
+        isAfkTransparentForPatrol = false
         afkHudContainer?.animate()?.cancel()
         afkUnlockHintTv?.animate()?.cancel()
         afkOverlayRoot?.let { view ->
@@ -2436,11 +2854,341 @@ class FloatingTriggerService : Service() {
         afkStatusTv = null
         afkSubStatusTv = null
         afkUnlockHintTv = null
+        syncPatrolCapsuleUi()
         if (restoreOrb && currentSettings.floatingTriggerEnabled && roiOverlayContainer == null) {
             setOrbVisible(true)
             wakeOrbFromEdge(animate = false)
             scheduleAutoHide()
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Floating Liquid-Glass Patrol Capsule (Q6)
+    // Displays active patrol room, countdown seconds, phase status, and manual
+    // 「下一间 / 暂停」 controls. Excludes its own bounds from OCR to avoid self-triggers.
+    // -------------------------------------------------------------------------
+    private fun computeNextPatrolWakeDelayMs(
+        rooms: List<RoomWithEvent>,
+        settings: AppSettings,
+        patrolState: PatrolUiState,
+        nowElapsed: Long,
+        nowWall: Long,
+    ): Long? {
+        if (!settings.loopPatrolEnabled || settings.allPaused) return null
+        var earliest: Long? = null
+        if (patrolState.phase == PatrolPhase.ADVANCING_DELAY) {
+            earliest = FloatingTickerPolicy.MIN_EVENT_WAKE_MS
+        }
+        for (entry in rooms) {
+            val room = entry.room
+            if (!room.enabled || room.linkExpired || !room.loopPatrolEnabled) continue
+            val ev = entry.event ?: continue
+            if (ev.status == EventStatus.CANCELLED || ev.status == EventStatus.NEEDS_CONFIRMATION) continue
+            val settleInMs = ev.remainingMillisAt(nowElapsed, nowWall) + GiftQueuePlanner.POST_DRAW_SETTLE_MS
+            if (settleInMs > 0L) {
+                val wakeIn = (settleInMs + 80L).coerceAtLeast(FloatingTickerPolicy.MIN_EVENT_WAKE_MS)
+                earliest = if (earliest == null) wakeIn else minOf(earliest, wakeIn)
+            }
+        }
+        return earliest
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun syncPatrolCapsuleUi() {
+        val patrol = currentPatrolState
+        val shouldShow = patrol.isCapsuleVisible &&
+            afkOverlayRoot == null &&
+            roiOverlayContainer == null &&
+            Settings.canDrawOverlays(this)
+
+        if (!shouldShow) {
+            dismissPatrolCapsule()
+            return
+        }
+
+        val isDark = isDarkOverlay()
+        val powerSaving = currentSettings.powerSavingModeEnabled
+        if (patrolCapsuleDialog != null &&
+            (patrolCapsuleLastDark != isDark || patrolCapsuleLastPowerSaving != powerSaving)
+        ) {
+            dismissPatrolCapsule()
+        }
+
+        if (patrolCapsuleDialog == null) {
+            createAndShowPatrolCapsule(isDark, powerSaving)
+        }
+
+        // Update live text & controls in-place (zero window churn!)
+        val dotColor = when (patrol.phase) {
+            PatrolPhase.BADGE_DETECTED,
+            PatrolPhase.WAITING_TASK_DONE,
+            PatrolPhase.ADVANCING_DELAY,
+            -> Color.parseColor("#16A34A")
+            PatrolPhase.PAUSED,
+            PatrolPhase.IDLE,
+            -> Color.parseColor("#F59E0B")
+            else -> Color.parseColor("#0A6CFF")
+        }
+        patrolDotDrawable?.setColor(dotColor)
+
+        val titleText = patrol.activeRoomName ?: if (patrol.pendingCount > 0) {
+            "循环队列 (${patrol.pendingCount}间)"
+        } else {
+            "循环巡检"
+        }
+        if (patrolRoomTv?.text?.toString() != titleText) {
+            patrolRoomTv?.text = titleText
+        }
+
+        val secLeft = ((patrol.waitRemainingMs + 999L) / 1000L).toInt().coerceAtLeast(0)
+        val timerText = when {
+            patrol.phase == PatrolPhase.ADVANCING_DELAY -> "切换中"
+            patrol.activeRoomId != null && secLeft > 0 -> "${secLeft}s"
+            patrol.pendingCount > 0 -> "排${patrol.pendingCount}"
+            else -> ""
+        }
+        patrolTimerTv?.let { tv ->
+            tv.visibility = if (timerText.isNotEmpty()) View.VISIBLE else View.GONE
+            if (tv.text?.toString() != timerText) tv.text = timerText
+            tv.setTextColor(dotColor)
+        }
+
+        val statusSuffix = if (patrol.activeRoomId != null && patrol.pendingCount > 0) {
+            "${patrol.statusText} · 余${patrol.pendingCount}间"
+        } else {
+            patrol.statusText
+        }
+        if (patrolStatusTv?.text?.toString() != statusSuffix) {
+            patrolStatusTv?.text = statusSuffix
+        }
+
+        patrolNextBtn?.visibility = if (patrol.activeRoomId != null) View.VISIBLE else View.GONE
+        val pauseLabel = if (patrol.phase == PatrolPhase.PAUSED) "继续" else "暂停"
+        if (patrolPauseBtn?.text?.toString() != pauseLabel) {
+            patrolPauseBtn?.text = pauseLabel
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun createAndShowPatrolCapsule(isDark: Boolean, powerSaving: Boolean) {
+        val dm = resources.displayMetrics
+        val capsuleWidth = min(dm.widthPixels - dp(28), dp(352))
+        val defaultY = dp(38)
+        if (patrolCapsuleY < 0) patrolCapsuleY = defaultY
+
+        val titleColor = if (isDark) Color.WHITE else Color.parseColor("#10141C")
+        val subColor = if (isDark) Color.parseColor("#B8C4D4") else Color.parseColor("#515B6C")
+        val pillBg = if (isDark) Color.parseColor("#2AFFFFFF") else Color.parseColor("#140F172A")
+        val primaryPillBg = if (isDark) Color.parseColor("#380A6CFF") else Color.parseColor("#1C0A6CFF")
+        val primaryPillFg = if (isDark) Color.parseColor("#8CC8FF") else Color.parseColor("#0A58F0")
+
+        val card = SoftGlassCardLayout(this, isDark, dp(20).toFloat(), powerSaving).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(10), dp(8))
+        }
+
+        val dotDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor("#0A6CFF"))
+        }
+        val dotView = View(this).apply {
+            background = dotDrawable
+            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
+                marginEnd = dp(9)
+            }
+        }
+
+        val infoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val roomTv = TextView(this).apply {
+            setTextColor(titleColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+        }
+        val timerTv = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            maxLines = 1
+        }
+        topRow.addView(roomTv)
+        topRow.addView(timerTv)
+
+        val statusTv = TextView(this).apply {
+            setTextColor(subColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(1) }
+        }
+        infoCol.addView(topRow)
+        infoCol.addView(statusTv)
+
+        val nextBtn = TextView(this).apply {
+            text = "下一间"
+            setTextColor(primaryPillFg)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setPadding(dp(9), dp(5), dp(9), dp(5))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(primaryPillBg)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(6) }
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                LoopPatrolCoordinator.skipToNext(this@FloatingTriggerService)
+            }
+        }
+
+        val pauseBtn = TextView(this).apply {
+            text = "暂停"
+            setTextColor(titleColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setPadding(dp(9), dp(5), dp(9), dp(5))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(pillBg)
+            }
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                LoopPatrolCoordinator.togglePause(this@FloatingTriggerService)
+            }
+        }
+
+        card.addView(dotView)
+        card.addView(infoCol)
+        card.addView(nextBtn)
+        card.addView(pauseBtn)
+
+        val dlg = createGlassDialog(
+            widthPx = capsuleWidth,
+            heightPx = WindowManager.LayoutParams.WRAP_CONTENT,
+            xPx = 0,
+            yPx = patrolCapsuleY,
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+            cornerRadiusPx = dp(20).toFloat(),
+            isOval = false,
+            blurRadiusDp = 10,
+            extraFlags = WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            contentView = card,
+        )
+
+        // Allow vertical dragging of capsule on info area so user can reposition freely
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        var downRawY = 0f
+        var startY = patrolCapsuleY
+        var dragging = false
+        infoCol.setOnTouchListener { _, event ->
+            val win = dlg.window ?: return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawY = event.rawY
+                    startY = patrolCapsuleY
+                    dragging = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = event.rawY - downRawY
+                    if (!dragging && abs(dy) > touchSlop) dragging = true
+                    if (dragging) {
+                        val maxY = (dm.heightPixels - dp(120)).coerceAtLeast(dp(38))
+                        patrolCapsuleY = (startY + dy.roundToInt()).coerceIn(dp(24), maxY)
+                        val attrs = win.attributes
+                        attrs.y = patrolCapsuleY
+                        runCatching { win.attributes = attrs }
+                        publishPatrolCapsuleExcludedRect()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    dragging = false
+                    true
+                }
+                else -> false
+            }
+        }
+
+        card.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (card.height > 0 && card.width > 0) {
+                patrolCapsuleHeightPx = card.height
+                patrolCapsuleWidthPx = card.width
+                publishPatrolCapsuleExcludedRect()
+            }
+        }
+
+        patrolCapsuleDialog = dlg
+        patrolDotDrawable = dotDrawable
+        patrolRoomTv = roomTv
+        patrolTimerTv = timerTv
+        patrolStatusTv = statusTv
+        patrolNextBtn = nextBtn
+        patrolPauseBtn = pauseBtn
+        patrolCapsuleLastDark = isDark
+        patrolCapsuleLastPowerSaving = powerSaving
+        patrolCapsuleWidthPx = capsuleWidth
+        patrolCapsuleHeightPx = dp(52)
+
+        runCatching { dlg.show() }
+        publishPatrolCapsuleExcludedRect()
+    }
+
+    private fun publishPatrolCapsuleExcludedRect() {
+        val (sw, sh) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager?.maximumWindowMetrics?.bounds
+            if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                bounds.width().toFloat() to bounds.height().toFloat()
+            } else {
+                val dm = resources.displayMetrics
+                dm.widthPixels.toFloat().coerceAtLeast(1f) to dm.heightPixels.toFloat().coerceAtLeast(1f)
+            }
+        } else {
+            val dm = resources.displayMetrics
+            dm.widthPixels.toFloat().coerceAtLeast(1f) to dm.heightPixels.toFloat().coerceAtLeast(1f)
+        }
+        val cw = patrolCapsuleWidthPx.toFloat().coerceAtLeast(dp(200).toFloat())
+        val ch = patrolCapsuleHeightPx.toFloat().coerceAtLeast(dp(48).toFloat())
+        val left = ((sw - cw) * 0.5f / sw).coerceIn(0f, 1f)
+        val right = ((sw + cw) * 0.5f / sw).coerceIn(0f, 1f)
+        val top = (patrolCapsuleY / sh).coerceIn(0f, 1f)
+        val bottom = ((patrolCapsuleY + ch) / sh).coerceIn(0f, 1f)
+        LoopPatrolCoordinator.setCapsuleExcludedRect(NormalizedRect(left, top, right, bottom).clamped())
+    }
+
+    private fun dismissPatrolCapsule() {
+        patrolCapsuleDialog?.let { dlg -> runCatching { dlg.dismiss() } }
+        patrolCapsuleDialog = null
+        patrolDotDrawable = null
+        patrolRoomTv = null
+        patrolTimerTv = null
+        patrolStatusTv = null
+        patrolNextBtn = null
+        patrolPauseBtn = null
+        patrolCapsuleLastDark = null
+        patrolCapsuleLastPowerSaving = null
+        LoopPatrolCoordinator.setCapsuleExcludedRect(null)
     }
 
     // -------------------------------------------------------------------------
@@ -2474,7 +3222,7 @@ class FloatingTriggerService : Service() {
         val dm = resources.displayMetrics
         val isDark = isDarkOverlay()
         val bannerWidth = min(dm.widthPixels - dp(28), dp(364))
-        val baseY = dp(52)
+        val baseY = if (patrolCapsuleDialog != null) dp(104) else dp(52)
 
         val titleColor = if (isDark) Color.WHITE else Color.parseColor("#10141C")
         val subColor = if (isDark) Color.parseColor("#B8C4D4") else Color.parseColor("#515B6C")
@@ -2776,7 +3524,12 @@ class FloatingTriggerService : Service() {
             val next = if (showNext) pendingAlertQueue.removeFirstOrNull() else null
             if (next != null) {
                 presentAlertBanner(next)
-            } else if (!currentSettings.floatingTriggerEnabled && orbDialog == null && roiOverlayContainer == null) {
+            } else if (!currentSettings.floatingTriggerEnabled &&
+                !currentSettings.loopPatrolEnabled &&
+                orbDialog == null &&
+                roiOverlayContainer == null &&
+                patrolCapsuleDialog == null
+            ) {
                 stopSelf()
             }
         }
@@ -2847,6 +3600,7 @@ class FloatingTriggerService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         handler.removeCallbacksAndMessages(null)
         edgeAnimator?.cancel()
         spinAnimator?.cancel()
@@ -2855,6 +3609,7 @@ class FloatingTriggerService : Service() {
         serviceScope.cancel()
         hideGesturePreview()
         dismissAfkOverlay(restoreOrb = false)
+        dismissPatrolCapsule()
         dismissAlertBanner(DismissMode.IMMEDIATE, showNext = false)
         dismissSubOrbMenu(scheduleHide = false)
         dismissRoomListGlassOverlay(scheduleHide = false)
@@ -3868,10 +4623,19 @@ class FloatingTriggerService : Service() {
         const val ACTION_OPEN_ROI_EDITOR = "com.example.giftbag.OPEN_ROI_EDITOR"
         const val ACTION_SHOW_ALERT_BANNER = "com.example.giftbag.SHOW_ALERT_BANNER"
         const val ACTION_REASSERT_AFK = "com.example.giftbag.REASSERT_AFK"
+        const val ACTION_PATROL_STATE_CHANGED = "com.example.giftbag.PATROL_STATE_CHANGED"
+
+        @Volatile
+        private var activeInstance: FloatingTriggerService? = null
 
         @Volatile
         var isAfkActive: Boolean = false
             private set
+
+        @Volatile
+        var isAfkTransparentForPatrol: Boolean = false
+            private set
+
         private const val EXTRA_ALERT_TITLE = "alert_title"
         private const val EXTRA_ALERT_SUBTITLE = "alert_subtitle"
         private const val EXTRA_ALERT_URL = "alert_url"
@@ -3917,6 +4681,10 @@ class FloatingTriggerService : Service() {
 
         fun reassertAfkBlackScreen(context: Context) {
             if (!isAfkActive) return
+            activeInstance?.let { svc ->
+                svc.handler.post { svc.scheduleAfkReassertBurst() }
+                return
+            }
             val appContext = context.applicationContext
             val intent = Intent(appContext, FloatingTriggerService::class.java).apply {
                 action = ACTION_REASSERT_AFK
@@ -3932,6 +4700,10 @@ class FloatingTriggerService : Service() {
         ) {
             val appContext = context.applicationContext
             if (!Settings.canDrawOverlays(appContext)) return
+            activeInstance?.let { svc ->
+                svc.handler.post { svc.enqueueAlertBanner(AlertToastItem(title, subtitle, jumpUrl)) }
+                return
+            }
             val intent = Intent(appContext, FloatingTriggerService::class.java).apply {
                 action = ACTION_SHOW_ALERT_BANNER
                 putExtra(EXTRA_ALERT_TITLE, title)
@@ -3941,6 +4713,45 @@ class FloatingTriggerService : Service() {
                 }
             }
             runCatching { appContext.startService(intent) }
+        }
+
+        fun notifyPatrolStateChanged(context: Context) {
+            activeInstance?.let { svc ->
+                svc.handler.post { svc.applyPatrolStateFromExternal() }
+                return
+            }
+            val appContext = context.applicationContext
+            if (!Settings.canDrawOverlays(appContext)) return
+            val intent = Intent(appContext, FloatingTriggerService::class.java).apply {
+                action = ACTION_PATROL_STATE_CHANGED
+            }
+            runCatching { appContext.startService(intent) }
+        }
+
+        /** Briefly lets gesture taps pass through the AFK overlay to Douyin, then restores touch blocking. */
+        fun withAfkTouchPassThrough(block: () -> Boolean): Boolean {
+            val svc = activeInstance
+            if (svc == null || !isAfkActive) return block()
+            return svc.runWithAfkOverlayOverride(
+                transparentBackground = null,
+                touchPassThrough = true,
+                settleMs = 90L,
+                fallback = { false },
+                block = block,
+            )
+        }
+
+        /** Briefly makes the AFK overlay transparent (0.001 brightness) for OCR screenshots, then restores it. */
+        fun <T> withAfkTransparentCapture(block: () -> T): T {
+            val svc = activeInstance
+            if (svc == null || !isAfkActive) return block()
+            return svc.runWithAfkOverlayOverride(
+                transparentBackground = true,
+                touchPassThrough = false,
+                settleMs = 140L,
+                fallback = block,
+                block = block,
+            )
         }
     }
 }

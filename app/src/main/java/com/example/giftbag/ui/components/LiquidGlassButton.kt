@@ -163,6 +163,9 @@ object LiquidGlassSphereShader {
     // Refined titanium-slate tint for Edit sphere
     val EditSlateLight = Color(0xFF56677F)
     val EditSlateDark = Color(0xFF516178)
+    // Neutral cool-gray tint for inactive Loop Patrol sphere (bright CobaltBlue when active)
+    val LoopInactiveLight = Color(0xFF7B8798)
+    val LoopInactiveDark = Color(0xFF475569)
     // Rich liquid crimson for Delete sphere
     val DeleteCrimson = Color(0xFFE53946)
 }

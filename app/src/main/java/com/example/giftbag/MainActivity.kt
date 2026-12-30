@@ -74,6 +74,7 @@ import com.example.giftbag.launcher.DouyinHostResolver
 import com.example.giftbag.launcher.DouyinLauncher
 import com.example.giftbag.launcher.LaunchResult
 import com.example.giftbag.launcher.SystemSettingsNavigator
+import com.example.giftbag.patrol.LoopPatrolCoordinator
 import com.example.giftbag.scheduler.GiftAlarmReceiver
 import com.example.giftbag.scheduler.GiftScheduler
 import com.example.giftbag.ui.components.AppIconButton
@@ -145,6 +146,7 @@ private fun GiftReminderRoot(
     val rooms by repo.roomsFlow.collectAsState()
     val settings by repo.settingsFlow.collectAsState()
     val monitorState by MonitorSessionBus.state.collectAsState()
+    val patrolState by LoopPatrolCoordinator.state.collectAsState()
 
     var destination by remember { mutableStateOf<AppDestination>(AppDestination.RootTabs) }
     var searchOverlayOpen by remember { mutableStateOf(false) }
@@ -217,7 +219,11 @@ private fun GiftReminderRoot(
                 permissions = queryPermissions(context)
                 repo.refresh()
                 repo.applyDailyAutoExpireIfNeeded()
-                FloatingTriggerService.sync(context, repo.getSettings().floatingTriggerEnabled)
+                val curSettings = repo.getSettings()
+                FloatingTriggerService.sync(
+                    context,
+                    curSettings.floatingTriggerEnabled || curSettings.loopPatrolEnabled,
+                )
                 clockState.value = UiClockTick(SystemClock.elapsedRealtime(), System.currentTimeMillis())
             }
         }
@@ -225,8 +231,11 @@ private fun GiftReminderRoot(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(settings.floatingTriggerEnabled) {
-        FloatingTriggerService.sync(context, settings.floatingTriggerEnabled)
+    LaunchedEffect(settings.floatingTriggerEnabled, settings.loopPatrolEnabled) {
+        FloatingTriggerService.sync(
+            context,
+            settings.floatingTriggerEnabled || settings.loopPatrolEnabled,
+        )
     }
 
     // Stable remembered callbacks so MonitorScreen, SettingsScreen & BottomBar skip unnecessary recompositions
@@ -277,7 +286,7 @@ private fun GiftReminderRoot(
                 SystemSettingsNavigator.openOverlayPermissionSettings(context)
             } else {
                 repo.updateSettings { it.copy(floatingTriggerEnabled = enabled) }
-                FloatingTriggerService.sync(context, enabled)
+                FloatingTriggerService.sync(context, enabled || latestSettings.loopPatrolEnabled)
             }
         }
     }
@@ -292,18 +301,37 @@ private fun GiftReminderRoot(
         }
     }
 
+    val onToggleLoopRoomCb = remember(context, repo) {
+        { room: Room ->
+            val next = !room.loopPatrolEnabled
+            repo.setRoomLoopPatrolEnabled(room.id, next)
+            LoopPatrolCoordinator.onTick(context)
+            Toast.makeText(
+                context,
+                if (next) "已加入循环巡检：${room.name}" else "已移出循环巡检：${room.name}",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+    val onPatrolNextCb = remember(context) { { LoopPatrolCoordinator.skipToNext(context) } }
+    val onPatrolTogglePauseCb = remember(context) { { LoopPatrolCoordinator.togglePause(context) } }
+    val onPatrolResetHibernationCb = remember(context) {
+        { LoopPatrolCoordinator.resetHibernationAndRetry(context) }
+    }
     val onEditRoomCb = remember { { room: Room -> destination = AppDestination.EditRoom(room.id) } }
-    val onDeleteRoomCb = remember(context, repo) {
+    val onDeleteRoomCb: (Room) -> Unit = remember(context, repo) {
         { room: Room ->
             repo.deleteRoom(room.id)
             GiftScheduler.scheduleNext(context)
+            LoopPatrolCoordinator.onTick(context)
         }
     }
     val onAddRoomCb = remember { { destination = AppDestination.EditRoom(null) } }
-    val onPauseAllChangeCb = remember(context, repo) {
+    val onPauseAllChangeCb: (Boolean) -> Unit = remember(context, repo) {
         { paused: Boolean ->
             repo.updateSettings { it.copy(allPaused = paused) }
             GiftScheduler.scheduleNext(context)
+            LoopPatrolCoordinator.onTick(context)
         }
     }
     val onReadClipboardQuickSaveCb = remember(context) {
@@ -328,6 +356,25 @@ private fun GiftReminderRoot(
     val onForceJumpChangeCb: (Boolean) -> Unit = remember(repo) {
         { enabled: Boolean ->
             repo.updateSettings { it.copy(forceJumpEnabled = enabled) }
+        }
+    }
+    val onLoopPatrolChangeCb: (Boolean) -> Unit = remember(context, repo) {
+        { enabled: Boolean ->
+            val updated = repo.updateSettings { it.copy(loopPatrolEnabled = enabled) }
+            LoopPatrolCoordinator.onTick(context)
+            if (enabled) {
+                if (!Settings.canDrawOverlays(context)) {
+                    Toast.makeText(context, "请先授予悬浮窗权限以展示循环巡检状态", Toast.LENGTH_LONG).show()
+                    SystemSettingsNavigator.openOverlayPermissionSettings(context)
+                } else {
+                    FloatingTriggerService.sync(context, true)
+                    if (!GiftAccessibilityService.isEnabled(context)) {
+                        Toast.makeText(context, "建议开启无障碍服务以自动识别新福袋与开奖状态", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } else {
+                FloatingTriggerService.sync(context, updated.floatingTriggerEnabled)
+            }
         }
     }
     val onSendTestNotificationCb = remember(context) {
@@ -513,9 +560,11 @@ private fun GiftReminderRoot(
                                             rooms = rooms,
                                             settings = settings,
                                             monitorState = monitorState,
+                                            patrolState = patrolState,
                                             clockTickProvider = clockTickProvider,
                                             contentPadding = padding,
                                             onJumpRoom = openDouyinRoom,
+                                            onToggleLoopRoom = onToggleLoopRoomCb,
                                             onEditRoom = onEditRoomCb,
                                             onDeleteRoom = onDeleteRoomCb,
                                             onAddRoom = onAddRoomCb,
@@ -523,6 +572,9 @@ private fun GiftReminderRoot(
                                             onReadClipboardQuickSave = onReadClipboardQuickSaveCb,
                                             onStopCapture = onStopCapture,
                                             onDismissSession = onDismissSessionCb,
+                                            onPatrolNext = onPatrolNextCb,
+                                            onPatrolTogglePause = onPatrolTogglePauseCb,
+                                            onPatrolResetHibernation = onPatrolResetHibernationCb,
                                         )
                                     } else {
                                         SettingsScreen(
@@ -532,6 +584,7 @@ private fun GiftReminderRoot(
                                             onLeadSecondsChange = onLeadSecondsChangeCb,
                                             onNotificationChange = onNotificationChangeCb,
                                             onForceJumpChange = onForceJumpChangeCb,
+                                            onLoopPatrolChange = onLoopPatrolChangeCb,
                                             onSendTestNotification = onSendTestNotificationCb,
                                             onFloatingTriggerChange = toggleFloatingTrigger,
                                             onFloatingAutoHideChange = onFloatingAutoHideChangeCb,
@@ -594,7 +647,7 @@ private fun GiftReminderRoot(
                                         existingRoom = existing,
                                         defaultLeadSeconds = settings.defaultLeadSeconds,
                                         contentPadding = padding,
-                                        onSave = { id, name, url, enabled, priority, leadOverride ->
+                                        onSave = { id, name, url, enabled, priority, leadOverride, loopPatrolEnabled ->
                                             repo.saveRoom(
                                                 id = id,
                                                 name = name,
@@ -602,8 +655,10 @@ private fun GiftReminderRoot(
                                                 enabled = enabled,
                                                 priority = priority,
                                                 leadSecondsOverride = leadOverride,
+                                                loopPatrolEnabled = loopPatrolEnabled,
                                             )
                                             GiftScheduler.scheduleNext(context)
+                                            LoopPatrolCoordinator.onTick(context)
                                             destination = AppDestination.RootTabs
                                         },
                                         onClearSavedRoi = { roomId -> repo.saveSavedRoi(roomId, null) },

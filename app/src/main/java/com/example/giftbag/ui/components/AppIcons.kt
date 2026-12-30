@@ -198,6 +198,30 @@ object AppIcons {
         }.build()
     }
 
+    val Loop: ImageVector by lazy {
+        // Crisp rounded two-arrow repeat/loop icon (distinct from single-arrow Refresh)
+        ImageVector.Builder("Loop", 24.dp, 24.dp, 24f, 24f).apply {
+            path(stroke = stroke, strokeLineWidth = 2.0f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                // Upper path -> right arrowhead
+                moveTo(5.2f, 11.2f)
+                verticalLineTo(9.4f)
+                curveTo(5.2f, 7.6f, 6.6f, 6.2f, 8.4f, 6.2f)
+                horizontalLineTo(18.4f)
+                moveTo(15.6f, 3.8f)
+                lineTo(18.6f, 6.2f)
+                lineTo(15.6f, 8.6f)
+                // Lower path -> left arrowhead
+                moveTo(18.8f, 12.8f)
+                verticalLineTo(14.6f)
+                curveTo(18.8f, 16.4f, 17.4f, 17.8f, 15.6f, 17.8f)
+                horizontalLineTo(5.6f)
+                moveTo(8.4f, 15.4f)
+                lineTo(5.4f, 17.8f)
+                lineTo(8.4f, 20.2f)
+            }
+        }.build()
+    }
+
     val Edit: ImageVector by lazy {
         ImageVector.Builder("Edit", 24.dp, 24.dp, 24f, 24f).apply {
             path(stroke = stroke, strokeLineWidth = 1.9f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {

@@ -72,14 +72,20 @@ object GiftQueuePlanner {
     const val MANUAL_JUMP_DEDUP_EXTRA_MS = 20_000L
 
     /** Wait after Room A's 00:00 draw so Douyin finishes judging & popping win/loss result. */
-    const val POST_DRAW_SETTLE_MS = 6_000L
+    const val POST_DRAW_SETTLE_MS = 2_000L
 
     /**
      * Minimum remaining time Room B must still have when Room A's post-draw settlement finishes
-     * in order to schedule a Strategy-B relay jump. If less remains (e.g. a 5s gap between A & B),
-     * notify only and never auto-jump.
+     * in order to schedule a Strategy-B relay jump. With POST_DRAW_SETTLE_MS = 2s, a 5s draw gap
+     * leaves 3s (< 3.5s) -> notify only; >= 6s gap (e.g. 25 -> 32 -> 39) relays sequentially.
      */
-    const val MIN_RELAY_REMAINING_MS = 4_000L
+    const val MIN_RELAY_REMAINING_MS = 3_500L
+
+    /**
+     * Minimum remaining time required when an already-queued RELAY_PENDING room wakes up after
+     * protection expires, absorbing minor OEM alarm jitter without dropping a scheduled relay.
+     */
+    const val MIN_RELAY_EXECUTE_REMAINING_MS = 1_500L
 
     fun isTooOverdueForAutoJump(remainingToTriggerMillis: Long): Boolean =
         remainingToTriggerMillis < -MAX_AUTO_JUMP_OVERDUE_MS
@@ -126,14 +132,12 @@ object GiftQueuePlanner {
                 remainingToTriggerMillis = remainingMs,
             )
         }.sortedWith(
-            compareBy<ScheduledItem> { it.alarmAtElapsed }
-                .thenBy {
-                    if (it.event.status == EventStatus.RELAY_PENDING) {
-                        it.remainingToTriggerMillis
-                    } else {
-                        Long.MIN_VALUE
-                    }
-                }
+            // All already-due items share the same immediate bucket (`nowElapsed`) and MUST execute
+            // strictly in earliest-draw order (`remainingToTriggerMillis`), so a later-drawing
+            // SCHEDULED room whose `draw - lead < nowElapsed` NEVER jumps ahead of an earlier-drawing
+            // RELAY_PENDING (or shorter-lead) room.
+            compareBy<ScheduledItem> { maxOf(it.alarmAtElapsed, nowElapsed) }
+                .thenBy { it.remainingToTriggerMillis }
                 .thenBy { it.room.priority }
                 .thenBy { it.event.id },
         )
@@ -152,6 +156,11 @@ object GiftQueuePlanner {
                 val itemTolerance = if (it.event.status == EventStatus.RELAY_PENDING) 0L else toleranceMs
                 it.alarmAtElapsed <= nowElapsed + itemTolerance
             }
+            .sortedWith(
+                compareBy<ScheduledItem> { it.remainingToTriggerMillis }
+                    .thenBy { it.room.priority }
+                    .thenBy { it.event.id },
+            )
     }
 
     fun decideForceJump(
@@ -162,7 +171,7 @@ object GiftQueuePlanner {
         val drawElapsed = nowElapsed + item.remainingToTriggerMillis
         if (activeProtection == null || nowElapsed >= activeProtection.protectedUntilElapsedMs) {
             return if (item.event.status == EventStatus.RELAY_PENDING &&
-                item.remainingToTriggerMillis < MIN_RELAY_REMAINING_MS
+                item.remainingToTriggerMillis < MIN_RELAY_EXECUTE_REMAINING_MS
             ) {
                 ForceJumpDecision.NotifyOnlyTooClose(drawGapMillis = 0L)
             } else {

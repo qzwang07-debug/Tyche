@@ -24,6 +24,7 @@ import com.example.giftbag.ocr.MlKitChineseOcrEngine
 import com.example.giftbag.ocr.OcrEngine
 import com.example.giftbag.ocr.OcrTextBox
 import com.example.giftbag.ocr.StabilizationResult
+import com.example.giftbag.patrol.LoopPatrolCoordinator
 import com.example.giftbag.scheduler.GiftScheduler
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -122,6 +123,7 @@ object AccessibilityQuickCaptureRunner {
         var detectedRoomName: String? = accessibility.readLiveRoomHeaderName()
         var headerOcrAttempted = detectedRoomName != null
         var activeRoi: NormalizedRect? = null
+        var useUnifiedCountdownRoi = false
         var customRoiFallenBack = false
         var customRoiMissStartedMs = 0L
         var consecutiveFailures = 0
@@ -256,6 +258,7 @@ object AccessibilityQuickCaptureRunner {
                             val best = found.candidate
                             if (best != null && best.score >= CountdownStabilizer.MIN_CONFIDENCE_DEFAULT) {
                                 activeRoi = found.lockedRoi ?: best.bounds
+                                useUnifiedCountdownRoi = found.useUnifiedRoi
                                 stabilizer.reset()
                                 val firstRes = stabilizer.record(best, nowElapsed)
                                 val hist = (firstRes as? StabilizationResult.Collecting)?.historySeconds
@@ -282,13 +285,44 @@ object AccessibilityQuickCaptureRunner {
                                 )
                             }
                         } else {
-                            val (cropBmp, cropRect) = FramePreprocessor.cropRoiForOcr(frame, activeRoi)
-                            val roiBoxes = try {
-                                engine.recognize(cropBmp, cropRect)
-                            } finally {
-                                cropBmp.recycle()
+                            var analysis = if (useUnifiedCountdownRoi) {
+                                val (cropBmp, cropRect) = FramePreprocessor.cropSuperGiftCountdownUnified(
+                                    frame = frame,
+                                    roi = activeRoi,
+                                    expandForTracking = true,
+                                )
+                                val roiBoxes = try {
+                                    engine.recognize(cropBmp, cropRect)
+                                } finally {
+                                    cropBmp.recycle()
+                                }
+                                CandidateScorer.analyze(boxes = roiBoxes, savedRoi = activeRoi)
+                            } else {
+                                val (cropBmp, cropRect) = FramePreprocessor.cropRoiForOcr(frame, activeRoi)
+                                val roiBoxes = try {
+                                    engine.recognize(cropBmp, cropRect)
+                                } finally {
+                                    cropBmp.recycle()
+                                }
+                                CandidateScorer.analyze(boxes = roiBoxes, savedRoi = activeRoi)
                             }
-                            val analysis = CandidateScorer.analyze(boxes = roiBoxes, savedRoi = activeRoi)
+                            if (!useUnifiedCountdownRoi && analysis.best == null && activeRoi.centerY in 0.48f..0.76f) {
+                                val (uBmp, uRect) = FramePreprocessor.cropSuperGiftCountdownUnified(
+                                    frame = frame,
+                                    roi = activeRoi,
+                                    expandForTracking = true,
+                                )
+                                val uBoxes = try {
+                                    engine.recognize(uBmp, uRect)
+                                } finally {
+                                    uBmp.recycle()
+                                }
+                                val uAnalysis = CandidateScorer.analyze(boxes = uBoxes, savedRoi = activeRoi)
+                                if (uAnalysis.best != null) {
+                                    analysis = uAnalysis
+                                    useUnifiedCountdownRoi = true
+                                }
+                            }
                             when (val result = stabilizer.record(analysis.best, nowElapsed)) {
                                 is StabilizationResult.Confirmed -> {
                                     val confirmed = CountdownCandidate(
@@ -303,6 +337,10 @@ object AccessibilityQuickCaptureRunner {
                                     )
                                     val confirmedWall = System.currentTimeMillis()
                                     val repoForCheck = GiftBagRepository.getInstance(appContext)
+                                    repoForCheck.applyDailyAutoExpireIfNeeded(
+                                        nowWall = confirmedWall,
+                                        nowElapsed = result.observedElapsedMs,
+                                    )
                                     val alreadyMatched = RoomNameMatcher.findReusableLiveRoom(
                                         detectedHeaderName = detectedRoomName,
                                         rooms = repoForCheck.getRoomsSnapshot(),
@@ -343,6 +381,7 @@ object AccessibilityQuickCaptureRunner {
                                 }
                                 is StabilizationResult.LostRoi -> {
                                     activeRoi = null
+                                    useUnifiedCountdownRoi = false
                                     MonitorSessionBus.update(
                                         MonitorSessionState.Scanning(
                                             roomId = -1L,
@@ -392,7 +431,27 @@ object AccessibilityQuickCaptureRunner {
         val candidate: CountdownCandidate?,
         val lockedRoi: NormalizedRect?,
         val usedCustomMiss: Boolean = false,
+        val useUnifiedRoi: Boolean = false,
     )
+
+    private fun expandSuperSheetTrackingRoi(bounds: NormalizedRect): NormalizedRect {
+        return NormalizedRect(
+            left = (bounds.left - 0.03f).coerceAtLeast(0.38f),
+            top = (bounds.top - 0.012f).coerceAtLeast(0.48f),
+            right = maxOf(bounds.right + 0.06f, 0.94f).coerceAtMost(0.99f),
+            bottom = (bounds.bottom + 0.012f).coerceAtMost(0.76f),
+        ).clamped()
+    }
+
+    private fun resolveCountdownRowRect(sheetBoxes: List<OcrTextBox>): NormalizedRect {
+        val anchor = sheetBoxes.firstOrNull { box ->
+            box.bounds.centerY in 0.50f..0.72f &&
+                (box.text.contains("后开奖") || box.text.contains("成功参与") || box.text.contains("福袋奖品"))
+        } ?: return FramePreprocessor.SUPER_GIFT_COUNTDOWN_ROW_STRIP
+        val top = (anchor.bounds.centerY - 0.042f).coerceIn(0.48f, 0.68f)
+        val bottom = (anchor.bounds.centerY + 0.042f).coerceIn(top + 0.07f, 0.74f)
+        return NormalizedRect(0.40f, top, 0.98f, bottom).clamped()
+    }
 
     private fun runDiscovery(
         frame: Bitmap,
@@ -412,6 +471,22 @@ object AccessibilityQuickCaptureRunner {
             if (best != null && best.score >= CountdownStabilizer.MIN_CONFIDENCE_DEFAULT) {
                 return DiscoveryResult(best, customGlobalRoi, usedCustomMiss = false)
             }
+            if (customGlobalRoi.centerY in 0.48f..0.76f) {
+                val (uBmp, uRect) = FramePreprocessor.cropSuperGiftCountdownUnified(
+                    frame = frame,
+                    roi = customGlobalRoi,
+                    expandForTracking = true,
+                )
+                val uBoxes = try {
+                    engine.recognize(uBmp, uRect)
+                } finally {
+                    uBmp.recycle()
+                }
+                val uBest = CandidateScorer.analyze(boxes = uBoxes, savedRoi = customGlobalRoi).best
+                if (uBest != null && uBest.score >= CountdownStabilizer.MIN_CONFIDENCE_DEFAULT) {
+                    return DiscoveryResult(uBest, customGlobalRoi, usedCustomMiss = false, useUnifiedRoi = true)
+                }
+            }
             return DiscoveryResult(null, null, usedCustomMiss = true)
         }
 
@@ -428,9 +503,34 @@ object AccessibilityQuickCaptureRunner {
             return DiscoveryResult(sheetBest, sheetBest.bounds)
         }
 
-        // Fallback 1: top-left outer badge strip (fast, targeted)
+        // Fast path 1b: Unified polarity pass for completed-task super gift sheet
+        // ("任务已完成 等待开奖" renders bright white rounded pills with pink digits that standard OCR often drops)
+        val hasSheetCue = DouyinVisualLocator.isSuperGiftSheetVisible(sheetBoxes) ||
+            sheetBoxes.any { it.text.contains("参与") || it.text.contains("开奖") || it.text.contains("奖品") }
+        var triedUnifiedPass = false
         val allBoxes = mutableListOf<OcrTextBox>()
         allBoxes += sheetBoxes
+        if (hasSheetCue) {
+            triedUnifiedPass = true
+            val rowRect = resolveCountdownRowRect(sheetBoxes)
+            val (uBmp, uRect) = FramePreprocessor.cropSuperGiftCountdownUnified(frame, rowRect)
+            val uBoxes = try {
+                engine.recognize(uBmp, uRect)
+            } finally {
+                uBmp.recycle()
+            }
+            allBoxes += uBoxes
+            val uBest = CandidateScorer.analyze(boxes = allBoxes).best
+            if (uBest != null && uBest.isSuperGiftSheet && uBest.score >= CountdownStabilizer.MIN_CONFIDENCE_DEFAULT) {
+                return DiscoveryResult(
+                    candidate = uBest,
+                    lockedRoi = expandSuperSheetTrackingRoi(uBest.bounds),
+                    useUnifiedRoi = true,
+                )
+            }
+        }
+
+        // Fallback 1: top-left outer badge strip (fast, targeted)
         val (stripBmp, stripRect) = FramePreprocessor.cropTopBadgeStrip(frame)
         try {
             allBoxes += engine.recognize(stripBmp, stripRect)
@@ -451,6 +551,28 @@ object AccessibilityQuickCaptureRunner {
         }
         val analysis = CandidateScorer.analyze(boxes = allBoxes)
         val best = analysis.best
+        if (best != null && best.score >= CountdownStabilizer.MIN_CONFIDENCE_DEFAULT) {
+            return DiscoveryResult(best, best.bounds)
+        }
+
+        // Fallback 3: final unified countdown strip check even if dark purple header text wasn't read
+        if (!triedUnifiedPass) {
+            val (uBmp, uRect) = FramePreprocessor.cropSuperGiftCountdownUnified(frame)
+            val uBoxes = try {
+                engine.recognize(uBmp, uRect)
+            } finally {
+                uBmp.recycle()
+            }
+            allBoxes += uBoxes
+            val uBest = CandidateScorer.analyze(boxes = allBoxes).best
+            if (uBest != null && uBest.score >= CountdownStabilizer.MIN_CONFIDENCE_DEFAULT) {
+                return DiscoveryResult(
+                    candidate = uBest,
+                    lockedRoi = if (uBest.isSuperGiftSheet) expandSuperSheetTrackingRoi(uBest.bounds) else uBest.bounds,
+                    useUnifiedRoi = uBest.isSuperGiftSheet,
+                )
+            }
+        }
         return DiscoveryResult(best, best?.bounds)
     }
 
@@ -485,6 +607,10 @@ object AccessibilityQuickCaptureRunner {
         // If the previous live broadcast ended or the link is old, fall through to fetch a fresh share link
         // so GiftBagDatabase.upsertRoom overwrites the stale URL in-place!
         val repo = GiftBagRepository.getInstance(appContext)
+        repo.applyDailyAutoExpireIfNeeded(
+            nowWall = observedWallMs,
+            nowElapsed = observedElapsedMs,
+        )
         val matchedRoom = RoomNameMatcher.findReusableLiveRoom(
             detectedHeaderName = detectedRoomName,
             rooms = repo.getRoomsSnapshot(),
@@ -508,6 +634,7 @@ object AccessibilityQuickCaptureRunner {
                 status = EventStatus.SCHEDULED,
                 prizeName = detectedPrizeName,
             )
+            LoopPatrolCoordinator.notifyRoomManuallyCaptured(appContext, matchedRoom.id)
             GiftScheduler.scheduleNext(appContext)
             MonitorSessionBus.update(
                 MonitorSessionState.QuickSaved(
@@ -568,72 +695,83 @@ object AccessibilityQuickCaptureRunner {
             if (cancelled.get()) return
         }
 
+        fun pollShareSheetOpen(steps: Int = 5): Boolean {
+            for (waitStep in 0..steps) {
+                Thread.sleep(120L)
+                if (cancelled.get()) return false
+                if (accessibility.isShareSheetOpen()) return true
+            }
+            return false
+        }
+
         updateFetchStatus("正在打开分享面板…")
         accessibility.tapShareButton()
-        var shareOpened = false
-        for (waitStep in 0..5) {
-            Thread.sleep(120L)
+        var shareOpened = pollShareSheetOpen(steps = 5)
+        if (cancelled.get()) return
+
+        // If a floating product recommendation card ("小黄车商品推荐") blocked the Share button,
+        // close only the floating card's × button and retry opening Share cleanly.
+        if (!shareOpened && accessibility.dismissFloatingProductCardIfPresent()) {
+            updateFetchStatus("正在关闭遮挡商品卡并重开分享…")
+            Thread.sleep(260L)
             if (cancelled.get()) return
-            if (accessibility.isShareSheetOpen()) {
-                shareOpened = true
-                break
-            }
+            accessibility.tapShareButton()
+            shareOpened = pollShareSheetOpen(steps = 5)
+            if (cancelled.get()) return
         }
+
         if (!shareOpened) {
-            accessibility.tapNormalizedPoint(0.925f, 0.940f)
-            for (waitStep in 0..4) {
-                Thread.sleep(120L)
-                if (cancelled.get()) return
-                if (accessibility.isShareSheetOpen()) {
-                    shareOpened = true
-                    break
-                }
-            }
-        }
-        if (shareOpened) {
-            // Allow share sheet slide-up animation to settle before clicking 「分享链接」
-            Thread.sleep(SHARE_SHEET_SETTLE_MS)
+            accessibility.tapNormalizedPoint(0.925f, 0.945f)
+            shareOpened = pollShareSheetOpen(steps = 4)
             if (cancelled.get()) return
         }
 
         var copied = false
         var shareTapWallMs = 0L
-        for (attempt in 0..1) {
+        if (shareOpened) {
+            // Allow share sheet slide-up animation to settle before clicking 「分享链接」
+            Thread.sleep(SHARE_SHEET_SETTLE_MS)
             if (cancelled.get()) return
-            if (attempt == 1) {
-                updateFetchStatus("正在滑动查找「分享链接」…")
-                accessibility.swipeShareSheetLeft()
-                Thread.sleep(550L)
-            } else {
-                updateFetchStatus("正在查找「分享链接」…")
-            }
 
-            val tapTime = System.currentTimeMillis()
-            if (accessibility.tapShareLinkByNode()) {
-                shareTapWallMs = tapTime
-                copied = true
-                break
-            }
-
-            val shareShot = accessibility.captureScreenBlocking(shotExecutor)
-            if (shareShot is AccessibilityShotResult.Success) {
-                val box = try {
-                    val (shareBmp, shareRect) = FramePreprocessor.cropShareSheetStrip(shareShot.bitmap)
-                    try {
-                        DouyinVisualLocator.findCopyLinkBox(engine.recognize(shareBmp, shareRect))
-                    } finally {
-                        shareBmp.recycle()
-                    }
-                } finally {
-                    if (!shareShot.bitmap.isRecycled) shareShot.bitmap.recycle()
+            for (attempt in 0..1) {
+                if (cancelled.get()) return
+                if (!accessibility.isShareSheetOpen()) break
+                if (attempt == 1) {
+                    updateFetchStatus("正在滑动查找「分享链接」…")
+                    if (!accessibility.swipeShareSheetLeft()) break
+                    Thread.sleep(550L)
+                    if (!accessibility.isShareSheetOpen()) break
+                } else {
+                    updateFetchStatus("正在查找「分享链接」…")
                 }
-                if (box != null) {
-                    val tapY = (box.top - 0.035f).coerceAtLeast(0.65f)
-                    val ocrTapTime = System.currentTimeMillis()
-                    if (accessibility.tapNormalizedPoint(box.centerX, tapY)) {
-                        shareTapWallMs = ocrTapTime
-                        copied = true
-                        break
+
+                val tapTime = System.currentTimeMillis()
+                if (accessibility.tapShareLinkByNode()) {
+                    shareTapWallMs = tapTime
+                    copied = true
+                    break
+                }
+
+                val shareShot = accessibility.captureScreenBlocking(shotExecutor)
+                if (shareShot is AccessibilityShotResult.Success) {
+                    val box = try {
+                        val (shareBmp, shareRect) = FramePreprocessor.cropShareSheetStrip(shareShot.bitmap)
+                        try {
+                            DouyinVisualLocator.findCopyLinkBox(engine.recognize(shareBmp, shareRect))
+                        } finally {
+                            shareBmp.recycle()
+                        }
+                    } finally {
+                        if (!shareShot.bitmap.isRecycled) shareShot.bitmap.recycle()
+                    }
+                    if (box != null && accessibility.isShareSheetOpen()) {
+                        val tapY = (box.top - 0.035f).coerceAtLeast(0.65f)
+                        val ocrTapTime = System.currentTimeMillis()
+                        if (accessibility.tapNormalizedPoint(box.centerX, tapY)) {
+                            shareTapWallMs = ocrTapTime
+                            copied = true
+                            break
+                        }
                     }
                 }
             }

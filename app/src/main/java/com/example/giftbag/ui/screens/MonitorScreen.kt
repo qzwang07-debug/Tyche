@@ -54,6 +54,8 @@ import com.example.giftbag.data.AppSettings
 import com.example.giftbag.data.EventStatus
 import com.example.giftbag.data.Room
 import com.example.giftbag.data.RoomWithEvent
+import com.example.giftbag.patrol.PatrolPhase
+import com.example.giftbag.patrol.PatrolUiState
 import com.example.giftbag.ui.components.AppCard
 import com.example.giftbag.ui.components.AppCompactButton
 import com.example.giftbag.ui.components.AppDangerButton
@@ -94,9 +96,11 @@ fun MonitorScreen(
     rooms: List<RoomWithEvent>,
     settings: AppSettings,
     monitorState: MonitorSessionState,
+    patrolState: PatrolUiState,
     clockTickProvider: () -> UiClockTick,
     contentPadding: PaddingValues,
     onJumpRoom: (Room) -> Unit,
+    onToggleLoopRoom: (Room) -> Unit,
     onEditRoom: (Room) -> Unit,
     onDeleteRoom: (Room) -> Unit,
     onAddRoom: () -> Unit,
@@ -104,6 +108,9 @@ fun MonitorScreen(
     onReadClipboardQuickSave: () -> Unit,
     onStopCapture: () -> Unit,
     onDismissSession: () -> Unit,
+    onPatrolNext: () -> Unit,
+    onPatrolTogglePause: () -> Unit,
+    onPatrolResetHibernation: () -> Unit,
 ) {
     var pendingDeleteRoom by remember { mutableStateOf<Room?>(null) }
     var openSwipeRoomId by remember { mutableStateOf<Long?>(null) }
@@ -168,6 +175,12 @@ fun MonitorScreen(
             onJumpRoom(room)
         }
     }
+    val handleToggleLoop = remember(onToggleLoopRoom) {
+        { room: Room ->
+            openSwipeRoomId = null
+            onToggleLoopRoom(room)
+        }
+    }
     val handleEdit = remember(onEditRoom) {
         { room: Room ->
             openSwipeRoomId = null
@@ -197,6 +210,20 @@ fun MonitorScreen(
                     remindersEnabled = !settings.allPaused,
                     onRemindersEnabledChange = { enabled -> onPauseAllChange(!enabled) },
                 )
+            }
+        }
+
+        // Active / paused / hibernated Loop Patrol banner
+        if (patrolState.isBannerVisibleInApp) {
+            item(key = "patrol_banner", contentType = "banner") {
+                Box(modifier = Modifier.padding(bottom = 12.dp)) {
+                    PatrolStatusBanner(
+                        patrolState = patrolState,
+                        onNext = onPatrolNext,
+                        onTogglePause = onPatrolTogglePause,
+                        onResetHibernation = onPatrolResetHibernation,
+                    )
+                }
             }
         }
 
@@ -312,6 +339,7 @@ fun MonitorScreen(
                     clockTickProvider = clockTickProvider,
                     onOpenSwipeChange = handleOpenSwipe,
                     onJumpRoom = handleJump,
+                    onToggleLoopRoom = handleToggleLoop,
                     onEditRoom = handleEdit,
                     onRequestDelete = handleRequestDelete,
                 )
@@ -355,6 +383,7 @@ private fun MonitorFlatRowSlot(
     clockTickProvider: () -> UiClockTick,
     onOpenSwipeChange: (Long, Boolean) -> Unit,
     onJumpRoom: (Room) -> Unit,
+    onToggleLoopRoom: (Room) -> Unit,
     onEditRoom: (Room) -> Unit,
     onRequestDelete: (Room) -> Unit,
 ) {
@@ -387,6 +416,7 @@ private fun MonitorFlatRowSlot(
                     clockTickProvider = clockTickProvider,
                     onOpenChange = onOpenSwipeChange,
                     onJump = onJumpRoom,
+                    onToggleLoop = onToggleLoopRoom,
                     onEdit = onEditRoom,
                     onDelete = onRequestDelete,
                 )
@@ -524,12 +554,55 @@ private fun CompactSessionBanner(
 }
 
 @Composable
+private fun PatrolStatusBanner(
+    patrolState: PatrolUiState,
+    onNext: () -> Unit,
+    onTogglePause: () -> Unit,
+    onResetHibernation: () -> Unit,
+) {
+    val secLeft = ((patrolState.waitRemainingMs + 999L) / 1000L).toInt().coerceAtLeast(0)
+    val (badgeText, tone) = when {
+        patrolState.phase == PatrolPhase.PAUSED -> "已暂停" to BadgeTone.AMBER
+        patrolState.phase == PatrolPhase.BADGE_DETECTED ||
+            patrolState.phase == PatrolPhase.WAITING_TASK_DONE ||
+            patrolState.phase == PatrolPhase.ADVANCING_DELAY -> "巡检中" to BadgeTone.GREEN
+        patrolState.activeRoomId != null -> "${secLeft}s" to BadgeTone.GREEN
+        patrolState.pendingCount > 0 -> "排${patrolState.pendingCount}" to BadgeTone.AMBER
+        else -> "已休眠" to BadgeTone.NEUTRAL
+    }
+    val headline = when {
+        !patrolState.activeRoomName.isNullOrBlank() ->
+            "${patrolState.activeRoomName} · ${patrolState.statusText}"
+        else -> patrolState.statusText
+    }
+    val showResetOnly = patrolState.activeRoomId == null &&
+        patrolState.pendingCount == 0 &&
+        patrolState.hibernatedCount > 0 &&
+        patrolState.phase != PatrolPhase.PAUSED
+
+    CompactSessionBanner(
+        title = headline,
+        badgeText = badgeText,
+        tone = tone,
+        primaryLabel = when {
+            showResetOnly -> "重新巡检"
+            patrolState.phase == PatrolPhase.PAUSED -> "继续"
+            else -> "暂停"
+        },
+        onPrimary = if (showResetOnly) onResetHibernation else onTogglePause,
+        secondaryLabel = if (patrolState.activeRoomId != null) "下一间" else null,
+        onSecondary = if (patrolState.activeRoomId != null) onNext else null,
+    )
+}
+
+@Composable
 private fun SwipeableGroupedRow(
     item: QueueDisplayItem,
     isOpen: Boolean,
     clockTickProvider: () -> UiClockTick,
     onOpenChange: (Long, Boolean) -> Unit,
     onJump: (Room) -> Unit,
+    onToggleLoop: (Room) -> Unit,
     onEdit: (Room) -> Unit,
     onDelete: (Room) -> Unit,
 ) {
@@ -537,7 +610,7 @@ private fun SwipeableGroupedRow(
     val powerSaving = LocalPowerSavingMode.current
     val scope = rememberCoroutineScope()
     val room = item.entry.room
-    val actionWidthDp = 112.dp
+    val actionWidthDp = 162.dp
     val actionWidthPx = remember(density) { with(density) { actionWidthDp.toPx() } }
 
     // Plain Float state instead of Animatable: zero coroutine/Animatable allocation when scrolling!
@@ -591,9 +664,22 @@ private fun SwipeableGroupedRow(
                             scaleY = s
                         }
                     },
-                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                LiquidGlassSphereButton(
+                    icon = AppIcons.Loop,
+                    contentDescription = if (room.loopPatrolEnabled) "移出循环巡检" else "加入循环巡检",
+                    tintColor = when {
+                        room.loopPatrolEnabled -> LiquidGlassSphereShader.CobaltBlue
+                        palette.isDark -> LiquidGlassSphereShader.LoopInactiveDark
+                        else -> LiquidGlassSphereShader.LoopInactiveLight
+                    },
+                    onClick = { onToggleLoop(room) },
+                    size = 42.dp,
+                    iconSize = 18.dp,
+                    surfaceColor = surfaceContainerColor,
+                )
                 LiquidGlassSphereButton(
                     icon = AppIcons.Edit,
                     contentDescription = "编辑",
@@ -744,14 +830,23 @@ private fun RoomRowMainContent(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = room.name,
-                fontSize = 15.5.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            Row(
                 modifier = Modifier.weight(1f),
-            )
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = room.name,
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (room.loopPatrolEnabled) {
+                    LoopMiniBadge()
+                }
+            }
             when (item.rowState) {
                 QueueRowState.ACTIVE_SCHEDULED,
                 QueueRowState.PAUSED,
@@ -816,5 +911,26 @@ private fun RoomRowMainContent(
                 )
             }
         }
+    }
+}
+
+@Composable
+internal fun LoopMiniBadge() {
+    val palette = LocalStatusPalette.current
+    val primary = MiuixTheme.colorScheme.primary
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(primary.copy(alpha = if (palette.isDark) 0.22f else 0.12f))
+            .padding(horizontal = 5.dp, vertical = 1.5.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = "循环",
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = primary,
+            maxLines = 1,
+        )
     }
 }

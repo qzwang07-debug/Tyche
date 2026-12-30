@@ -56,13 +56,13 @@ class RoomNameMatcherTest {
     }
 
     @Test
-    fun reusableLiveRoomHonorsActiveSessionRecentGapMaxAgeAndInvalidation() {
+    fun reusableLiveRoomStaysValidIndefinitelyUntilExplicitlyExpired() {
         val nowWall = 10_000_000_000L
         val nowElapsed = 5_000_000L
         val minMs = 60_000L
         val hourMs = 60L * minMs
 
-        // 1) Active countdown + fresh link -> skip Share
+        // 1) Active countdown -> skip Share
         val activeEntry = RoomWithEvent(
             room = Room(
                 id = 1,
@@ -87,66 +87,51 @@ class RoomNameMatcherTest {
             RoomNameMatcher.findReusableLiveRoom("ATK游戏键盘官方...", listOf(activeEntry), nowWall, nowElapsed)?.id,
         )
 
-        // 2) Recently ended bag (10m ago) + fresh link (30m old) -> same broadcast, skip Share
-        val recentEndedEntry = RoomWithEvent(
+        // 2) Ended > 1h ago and link > 12h old -> STILL reuses saved link (no arbitrary timeout)
+        val longAgoEntry = RoomWithEvent(
             room = Room(
                 id = 2,
                 name = "VGN外设官方直播间",
                 url = "https://v.douyin.com/fresh2/",
-                updatedAt = nowWall - 30 * minMs,
+                updatedAt = nowWall - 12 * hourMs,
+                linkUpdatedAt = nowWall - 12 * hourMs,
+                linkExpired = false,
             ),
             event = GiftEvent(
                 id = 20,
                 roomId = 2,
-                observedAt = nowWall - 15 * minMs,
-                observedElapsedRealtime = nowElapsed - 15 * minMs,
+                observedAt = nowWall - 3 * hourMs,
+                observedElapsedRealtime = nowElapsed - 3 * hourMs,
                 remainingSeconds = 300,
-                triggerAt = nowWall - 10 * minMs,
-                triggerElapsedRealtime = nowElapsed - 10 * minMs,
+                triggerAt = nowWall - 2 * hourMs,
+                triggerElapsedRealtime = nowElapsed - 2 * hourMs,
                 confidence = 0.9f,
                 status = EventStatus.TRIGGERED,
             ),
         )
         assertEquals(
             2L,
-            RoomNameMatcher.findReusableLiveRoom("VGN外设官方直播间", listOf(recentEndedEntry), nowWall, nowElapsed)?.id,
+            RoomNameMatcher.findReusableLiveRoom("VGN外设官方直播间", listOf(longAgoEntry), nowWall, nowElapsed)?.id,
         )
 
-        // 2b) Ended 50m ago (within 60m session gap) -> still same broadcast, skip Share
-        val within60mEntry = recentEndedEntry.copy(
-            event = recentEndedEntry.event!!.copy(
-                observedAt = nowWall - 55 * minMs,
-                triggerAt = nowWall - 50 * minMs,
+        // 3) Room with no recorded event yet and valid non-expired link -> also reuses saved link
+        val noEventEntry = RoomWithEvent(
+            room = Room(
+                id = 3,
+                name = "酷玩数码官方旗舰店",
+                url = "https://v.douyin.com/fresh3/",
+                updatedAt = nowWall - 24 * hourMs,
+                linkUpdatedAt = nowWall - 24 * hourMs,
+                linkExpired = false,
             ),
+            event = null,
         )
         assertEquals(
-            2L,
-            RoomNameMatcher.findReusableLiveRoom("VGN外设官方直播间", listOf(within60mEntry), nowWall, nowElapsed)?.id,
+            3L,
+            RoomNameMatcher.findReusableLiveRoom("酷玩数码官方旗舰店", listOf(noEventEntry), nowWall, nowElapsed)?.id,
         )
 
-        // 3) Ended > 60m ago -> MUST re-fetch fresh share link
-        val staleGapEntry = recentEndedEntry.copy(
-            event = recentEndedEntry.event.copy(
-                observedAt = nowWall - 75 * minMs,
-                triggerAt = nowWall - 70 * minMs,
-            ),
-        )
-        assertNull(
-            RoomNameMatcher.findReusableLiveRoom("VGN外设官方直播间", listOf(staleGapEntry), nowWall, nowElapsed),
-        )
-
-        // 4) Link older than 6h (even if updatedAt was recently touched by ROI/settings) -> MUST re-fetch
-        val staleLinkAgeEntry = recentEndedEntry.copy(
-            room = recentEndedEntry.room.copy(
-                updatedAt = nowWall - 1 * minMs,
-                linkUpdatedAt = nowWall - 7 * hourMs,
-            ),
-        )
-        assertNull(
-            RoomNameMatcher.findReusableLiveRoom("VGN外设官方直播间", listOf(staleLinkAgeEntry), nowWall, nowElapsed),
-        )
-
-        // 5) Explicitly invalidated after detecting 「直播已结束」 (linkExpired == true) -> MUST re-fetch immediately
+        // 4) Explicitly invalidated (via daily auto-expire time OR detecting 「直播已结束」) -> MUST re-fetch
         val invalidatedEntry = activeEntry.copy(
             room = activeEntry.room.copy(linkExpired = true),
         )

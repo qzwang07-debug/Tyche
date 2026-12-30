@@ -3,11 +3,11 @@ package com.example.giftbag.ocr
 object CountdownParser {
     private const val MAX_SECONDS = 3599
 
-    private val priceOrInvalidContextRegex = Regex("""[¥￥]\s*\d+|\d+\s*(?:元|折|人|万|w|W|%|件|份|个)""")
+    private val priceOrInvalidContextRegex = Regex("""[¥￥]\s*\d+|\d+\s*(?:元|折|人|万|w|W|%|件|份|个)|成功参与\s*[/|\\]""")
 
-    // Clock patterns like 04:08, 13:31, O4:08, 0l:25, 02：35, 05 : 52 后开奖
+    // Clock patterns like 04:08, 13:31, O4:08, 0l:25, 02：35, 05 : 52 后开奖, 05 . 52 后开奖
     private val clockWithDrawRegex = Regex(
-        """(?<![0-9A-Za-z])([0-9OoDQIl|ZBS]{1,2})\s*[:：;；]\s*([0-9OoDQIl|ZBS]{2})\s*(?:后开奖|后截止|开奖)""",
+        """(?<![0-9A-Za-z])([0-9OoDQIl|ZBS]{1,2})\s*[:：;；.·]\s*([0-9OoDQIl|ZBS]{2})\s*(?:后开奖|后截止|开奖)""",
     )
     private val splitBoxDrawRegex = Regex(
         """(?<![0-9A-Za-z])([0-9OoDQIl|ZBS]{1,2})\s+([0-9OoDQIl|ZBS]{2})\s*(?:后开奖|后截止|开奖)""",

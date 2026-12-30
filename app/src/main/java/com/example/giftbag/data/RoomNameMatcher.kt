@@ -138,53 +138,31 @@ object RoomNameMatcher {
     }
 
     /**
-     * Returns an existing room whose saved Douyin live URL is still fresh enough to reuse
-     * without re-tapping Share.
+     * Returns an existing room whose saved Douyin live URL can be reused directly without
+     * re-tapping Share.
      *
-     * Douyin live share links bind to a single broadcast session and go permanently dead once
-     * the streamer ends that broadcast. Therefore we ONLY skip Share when:
-     *  1) Room name matches uniquely and saved URL is valid;
-     *  2) The URL was NOT invalidated (updatedAt > 0) and is <= [LINK_MAX_AGE_MS] (2h) old;
-     *  3) The room either still has an active countdown OR its last gift bag finished within
-     *     [RECENT_SESSION_GAP_MS] (25m), indicating the user is farming the same live session.
+     * No arbitrary time limit (1h/6h) is applied: once a room has a valid saved URL, it is
+     * reused indefinitely as long as:
+     *  1) Room name matches uniquely (matrix-account collision guard still enforced);
+     *  2) Saved URL is valid;
+     *  3) The link has NOT been marked expired (`linkExpired == false`), which happens ONLY
+     *     when the user's configured daily auto-expire cutoff passes or when jumping into the
+     *     room detects 「直播已结束」.
      *
-     * Otherwise returns null so capture fetches a fresh share link and overwrites the stale URL.
+     * Once `linkExpired == true`, returns null so capture fetches a fresh share link and
+     * overwrites the expired URL in-place.
      */
     fun findReusableLiveRoom(
         detectedHeaderName: String?,
         rooms: List<RoomWithEvent>,
-        nowWall: Long,
-        nowElapsed: Long,
+        nowWall: Long = 0L,
+        nowElapsed: Long = 0L,
     ): Room? {
         val matched = findUniqueMatchingRoom(detectedHeaderName, rooms) ?: return null
         if (!ShareLinkParser.isValidUrl(matched.url)) return null
-        val entry = rooms.firstOrNull { it.room.id == matched.id } ?: return null
-
-        // Link explicitly invalidated (e.g. detected 「直播已结束」) or never timestamped
         if (matched.linkExpired) return null
-        val linkUpdatedAt = matched.linkUpdatedAt.takeIf { it > 0L } ?: matched.updatedAt
-        if (linkUpdatedAt <= 0L) return null
-        if (nowWall - linkUpdatedAt > LINK_MAX_AGE_MS) return null
-
-        val event = entry.event
-        if (event != null) {
-            if ((event.status == EventStatus.SCHEDULED || event.status == EventStatus.RELAY_PENDING) &&
-                event.remainingMillisAt(nowElapsed, nowWall) > 0L
-            ) {
-                return matched
-            }
-            val lastAnchorWall = maxOf(event.triggerAt, event.observedAt)
-            if (lastAnchorWall > 0L && nowWall - lastAnchorWall <= RECENT_SESSION_GAP_MS) {
-                return matched
-            }
-            return null
-        }
-
-        // Room with no recorded event yet: only reuse if its link was just saved in this session
-        return if (nowWall - linkUpdatedAt <= RECENT_SESSION_GAP_MS) matched else null
+        return matched
     }
 
     const val MIN_DISTINCTIVE_PREFIX_LEN = 5
-    const val LINK_MAX_AGE_MS = 6L * 60L * 60L * 1000L
-    const val RECENT_SESSION_GAP_MS = 60L * 60L * 1000L
 }

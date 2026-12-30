@@ -21,6 +21,7 @@ object FloatingTickerPolicy {
     const val POWER_SAVING_TRANSIENT_MS = 500L
     const val POWER_SAVING_VISIBLE_ACTIVE_MS = 1000L
     const val OVERLAY_IDLE_MS = 1000L
+    const val PATROL_ACTIVE_TICK_MS = 1000L
     const val MIN_EVENT_WAKE_MS = 250L
     const val TUCKED_FINAL_MINUTE_STEP_MS = 1000L
 
@@ -41,7 +42,14 @@ object FloatingTickerPolicy {
         nextDueTriggerDelayMs: Long?,
         hasTransientSession: Boolean,
         isRoomListOrSubOrbOpen: Boolean,
+        hasActivePatrol: Boolean = false,
+        nextPatrolWakeDelayMs: Long? = null,
     ): Long {
+        val earliestEventWake = minPositive(
+            nextDueTriggerDelayMs?.coerceAtLeast(MIN_EVENT_WAKE_MS),
+            nextPatrolWakeDelayMs?.coerceAtLeast(MIN_EVENT_WAKE_MS),
+        )
+
         // 1. Active OCR scanning / auto-fetching / manual link wait / quick-saved toast
         if (hasTransientSession) {
             return if (powerSavingMode) POWER_SAVING_TRANSIENT_MS else NORMAL_ACTIVE_MS
@@ -50,11 +58,14 @@ object FloatingTickerPolicy {
         // 2. Pure-black OLED AFK mode: event-driven in BOTH Normal and Power-Saving modes!
         if (afkOverlayActive) {
             if (afkAutoLockPending) return -1L
+            if (hasActivePatrol) {
+                return clampWithDue(PATROL_ACTIVE_TICK_MS, earliestEventWake)
+            }
             if (afkPeekVisible) {
-                return clampWithDue(OVERLAY_IDLE_MS, nextDueTriggerDelayMs)
+                return clampWithDue(OVERLAY_IDLE_MS, earliestEventWake)
             }
             val candidate = minPositive(
-                nextDueTriggerDelayMs?.coerceAtLeast(MIN_EVENT_WAKE_MS),
+                earliestEventWake,
                 afkRemainingUntilLockMs?.coerceAtLeast(MIN_EVENT_WAKE_MS),
                 if (afkRemainingUntilLockMs == null && fastestRemainingMs != null && fastestRemainingMs > 0L) {
                     (fastestRemainingMs + AfkAutoLockPolicy.POST_DRAW_LOCK_BUFFER_MS).coerceAtLeast(MIN_EVENT_WAKE_MS)
@@ -67,27 +78,35 @@ object FloatingTickerPolicy {
 
         // 3. Open interactive floating menu or live room list overlay
         if (isRoomListOrSubOrbOpen) {
-            return clampWithDue(OVERLAY_IDLE_MS, nextDueTriggerDelayMs)
+            return clampWithDue(OVERLAY_IDLE_MS, earliestEventWake)
         }
 
-        // 4. Completely idle (no counting-down gift bags): sleep at 0 Hz!
+        // 4. Active loop patrol (even when no Tier 1 countdowns remain): tick 1Hz for capsule & transitions
+        if (hasActivePatrol && !hasActiveCountdown) {
+            return clampWithDue(PATROL_ACTIVE_TICK_MS, earliestEventWake)
+        }
+
+        // 5. Completely idle (no counting-down gift bags and no active patrol): sleep until next patrol settle or 0 Hz!
         if (!hasActiveCountdown) {
-            return -1L
+            return earliestEventWake ?: -1L
         }
 
-        // 5. Power-Saving Mode active countdowns
+        // 6. Power-Saving Mode active countdowns
         if (powerSavingMode) {
+            if (hasActivePatrol) {
+                return clampWithDue(PATROL_ACTIVE_TICK_MS, earliestEventWake)
+            }
             if (isEdgeTucked) {
                 // Event-driven: wake ONLY when displayed minute text flips or when backup trigger is due!
                 val displayStepMs = computeNextDisplayFlipDelayMs(fastestRemainingMs)
-                return clampWithDue(displayStepMs, nextDueTriggerDelayMs)
+                return clampWithDue(displayStepMs, earliestEventWake)
             }
-            return clampWithDue(POWER_SAVING_VISIBLE_ACTIVE_MS, nextDueTriggerDelayMs)
+            return clampWithDue(POWER_SAVING_VISIBLE_ACTIVE_MS, earliestEventWake)
         }
 
-        // 6. Normal Mode active countdowns
+        // 7. Normal Mode active countdowns
         val baseDelay = if (isEdgeTucked) NORMAL_TUCKED_ACTIVE_MS else NORMAL_ACTIVE_MS
-        return clampWithDue(baseDelay, nextDueTriggerDelayMs)
+        return clampWithDue(baseDelay, earliestEventWake)
     }
 
     /**

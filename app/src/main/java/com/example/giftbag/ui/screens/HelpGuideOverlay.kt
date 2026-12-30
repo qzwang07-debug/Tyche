@@ -190,7 +190,7 @@ fun HelpGuideOverlay(
                     bullets = listOf(
                         GuideBullet(
                             lead = "点击展开 5 颗等大功能球：",
-                            detail = "支持「息屏挂机（OLED 防烧屏、黑屏自动跳转、全部开奖后 6 秒锁屏）」「采集」「最快倒计时（长按队列）」「修改区域」与「关闭悬浮窗」。",
+                            detail = "支持「息屏挂机（OLED 防烧屏、黑屏自动跳转、全部开奖后 2 秒锁屏）」「采集」「最快倒计时（长按队列）」「修改区域」与「关闭悬浮窗」。",
                         ),
                         GuideBullet(
                             lead = "贴边隐藏与滑动手势：",
@@ -764,7 +764,7 @@ private fun GuideJumpRelayStep(
             GuideBulletRow(
                 bullet = GuideBullet(
                     lead = "防抢跳智能排班（策略 B）：",
-                    detail = "自动切入直播间 A 后保护至开奖后 +6 秒；间隔过近的 B 仅弹顶部柔光横幅绝不抢跳，时间充足则等 A 结算后自动接力。",
+                    detail = "自动切入直播间 A 后保护至开奖后 +2 秒；间隔过近的 B 仅弹顶部柔光横幅绝不抢跳，时间充足则等 A 结算后自动接力。",
                 ),
                 accent = MiuixTheme.colorScheme.primary,
             )

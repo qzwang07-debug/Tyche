@@ -9,9 +9,9 @@ import com.example.giftbag.data.RoomWithEvent
  * - If the user entered AFK with at least one active countdown (or an imminent
  *   just-triggered draw whose draw moment hasn't finished settling yet), auto-lock
  *   is armed.
- * - While any room is still scheduled, relay-pending, or triggered with draw+6s
+ * - While any room is still scheduled, relay-pending, or triggered with draw+2s
  *   not yet reached, AFK stays dark and lets Douyin switch rooms silently underneath.
- * - Once ALL monitored gift bags have finished drawing AND the 6-second settlement
+ * - Once ALL monitored gift bags have finished drawing AND the 2-second settlement
  *   buffer has elapsed, returns `shouldLockNow = true`.
  * - If the user entered AFK with zero active countdowns (pure manual hang), auto-lock
  *   stays disarmed so the screen never unexpectedly locks.
@@ -24,11 +24,11 @@ data class AfkLockEvaluation(
 )
 
 object AfkAutoLockPolicy {
-    const val POST_DRAW_LOCK_BUFFER_MS = 6_000L
+    const val POST_DRAW_LOCK_BUFFER_MS = 2_000L
 
     /**
      * Computes the latest draw-completion wall/elapsed deadline across all rooms that are
-     * currently scheduled, relay-pending, or already triggered but not yet past draw+6s.
+     * currently scheduled, relay-pending, or already triggered but not yet past draw+2s.
      * Returns 0L if no active/settling gift bag exists.
      */
     fun latestPendingDrawElapsed(
@@ -46,7 +46,7 @@ object AfkAutoLockPolicy {
             if (!isTrackedStatus) continue
 
             val remainingMs = event.remainingMillisAt(nowElapsed, nowWall)
-            // Track any gift bag whose draw+6s hasn't completed yet
+            // Track any gift bag whose draw+2s hasn't completed yet
             if (remainingMs + POST_DRAW_LOCK_BUFFER_MS > 0L) {
                 val drawElapsed = nowElapsed + remainingMs
                 if (drawElapsed > latestDrawElapsed) {
@@ -63,9 +63,10 @@ object AfkAutoLockPolicy {
         rooms: List<RoomWithEvent>,
         nowElapsed: Long,
         nowWall: Long,
+        hasActivePatrolWork: Boolean = false,
     ): AfkLockEvaluation {
         val currentLatestDraw = latestPendingDrawElapsed(rooms, nowElapsed, nowWall)
-        val armed = wasArmed || currentLatestDraw > 0L
+        val armed = wasArmed || currentLatestDraw > 0L || hasActivePatrolWork
         if (!armed) {
             return AfkLockEvaluation(
                 armed = false,
@@ -76,7 +77,7 @@ object AfkAutoLockPolicy {
         }
 
         // If a room's countdown is still active or settling, push deadline forward;
-        // if rooms were cancelled/expired early, fall back to the earlier tracked finish (or now + 6s if all just cleared).
+        // if rooms were cancelled/expired early, fall back to the earlier tracked finish (or now + 2s if all just cleared).
         val effectiveDrawElapsed = when {
             currentLatestDraw > 0L -> maxOf(currentLatestDraw, previousLatestDrawElapsed)
             previousLatestDrawElapsed > 0L -> previousLatestDrawElapsed
@@ -86,7 +87,7 @@ object AfkAutoLockPolicy {
         val remainingUntilLock = (lockAtElapsed - nowElapsed).coerceAtLeast(0L)
         return AfkLockEvaluation(
             armed = true,
-            shouldLockNow = currentLatestDraw == 0L && nowElapsed >= lockAtElapsed,
+            shouldLockNow = !hasActivePatrolWork && currentLatestDraw == 0L && nowElapsed >= lockAtElapsed,
             latestFinishElapsedMs = lockAtElapsed,
             remainingUntilLockMs = remainingUntilLock,
         )

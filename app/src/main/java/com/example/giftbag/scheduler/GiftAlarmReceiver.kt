@@ -23,6 +23,7 @@ import com.example.giftbag.data.EventStatus
 import com.example.giftbag.data.GiftBagRepository
 import com.example.giftbag.launcher.DouyinLauncher
 import com.example.giftbag.launcher.LaunchResult
+import com.example.giftbag.patrol.LoopPatrolCoordinator
 
 class GiftAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
@@ -148,6 +149,7 @@ class GiftAlarmReceiver : BroadcastReceiver() {
                                         nowElapsed = nowElapsed,
                                         nowWall = nowWall,
                                     )
+                                    LoopPatrolCoordinator.notifyTier1JumpExecuted(appContext, item.room.id)
                                     if (isRelayRetry) {
                                         "上一场已开奖，已自动接力跳转至当前直播间"
                                     } else {
@@ -185,6 +187,10 @@ class GiftAlarmReceiver : BroadcastReceiver() {
                     }
 
                     is ForceJumpDecision.DeferRelay -> {
+                        Log.i(
+                            TAG,
+                            "DeferRelay room=${item.room.name} relayInMs=${(decision.relayAtElapsedMs - nowElapsed).coerceAtLeast(0L)} remAtRelayMs=${decision.remainingAtRelayMs} retry=$isRelayRetry",
+                        )
                         if (!isRelayRetry) {
                             repo.updateEventStatus(item.event.id, EventStatus.RELAY_PENDING)
                             if (!inAfkBlackScreen) {
@@ -210,6 +216,7 @@ class GiftAlarmReceiver : BroadcastReceiver() {
                     }
 
                     is ForceJumpDecision.NotifyOnlyTooClose -> {
+                        Log.i(TAG, "NotifyOnlyTooClose room=${item.room.name} drawGapMs=${decision.drawGapMillis} retry=$isRelayRetry")
                         repo.updateEventStatus(item.event.id, EventStatus.TRIGGERED)
                         if (!inAfkBlackScreen && !isRelayRetry) {
                             val gapSec = ((decision.drawGapMillis + 500L) / 1000L).coerceAtLeast(0L)
@@ -240,6 +247,9 @@ class GiftAlarmReceiver : BroadcastReceiver() {
             }
 
             GiftScheduler.scheduleNext(appContext)
+            if (settings.loopPatrolEnabled && Settings.canDrawOverlays(appContext)) {
+                FloatingTriggerService.notifyPatrolStateChanged(appContext)
+            }
             true
         }
 

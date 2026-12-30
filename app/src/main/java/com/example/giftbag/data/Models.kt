@@ -117,6 +117,7 @@ data class Room(
     val linkExpired: Boolean = false,
     val hostSecUserId: String? = null,
     val lastPrizeName: String? = null,
+    val loopPatrolEnabled: Boolean = false,
 ) {
     fun effectiveLeadSeconds(defaultLeadSeconds: Int): Int =
         LeadTimePolicy.normalize(leadSecondsOverride ?: defaultLeadSeconds)
@@ -198,6 +199,7 @@ data class AppSettings(
     val defaultLeadSeconds: Int = LeadTimePolicy.DEFAULT_SECONDS,
     val notificationEnabled: Boolean = true,
     val forceJumpEnabled: Boolean = false,
+    val loopPatrolEnabled: Boolean = false,
     val allPaused: Boolean = false,
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val powerSavingModeEnabled: Boolean = false,

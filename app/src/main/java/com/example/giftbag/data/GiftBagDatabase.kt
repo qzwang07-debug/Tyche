@@ -34,7 +34,8 @@ class GiftBagDatabase(context: Context) :
                 $COL_LINK_UPDATED_AT INTEGER NOT NULL DEFAULT 0,
                 $COL_LINK_EXPIRED INTEGER NOT NULL DEFAULT 0,
                 $COL_HOST_SEC_UID TEXT,
-                $COL_LAST_PRIZE_NAME TEXT
+                $COL_LAST_PRIZE_NAME TEXT,
+                $COL_LOOP_PATROL_ENABLED INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
@@ -75,6 +76,9 @@ class GiftBagDatabase(context: Context) :
         }
         if (oldVersion < 4) {
             db.execSQL("ALTER TABLE $TABLE_ROOMS ADD COLUMN $COL_LAST_PRIZE_NAME TEXT")
+        }
+        if (oldVersion < 5) {
+            db.execSQL(MIGRATION_4_TO_5_SQL)
         }
     }
 
@@ -173,6 +177,7 @@ class GiftBagDatabase(context: Context) :
         priority: Int,
         leadSecondsOverride: Int?,
         lastPrizeName: String? = null,
+        loopPatrolEnabled: Boolean? = null,
         now: Long = System.currentTimeMillis(),
     ): Room {
         val db = writableDatabase
@@ -197,6 +202,7 @@ class GiftBagDatabase(context: Context) :
             else -> existingRoom.hostSecUserId
         }
         val effectivePrizeName = cleanPrize ?: existingRoom?.lastPrizeName
+        val effectiveLoopPatrol = loopPatrolEnabled ?: (existingRoom?.loopPatrolEnabled ?: false)
 
         val values = ContentValues().apply {
             put(COL_NAME, cleanName)
@@ -217,6 +223,7 @@ class GiftBagDatabase(context: Context) :
             } else {
                 putNull(COL_LAST_PRIZE_NAME)
             }
+            put(COL_LOOP_PATROL_ENABLED, if (effectiveLoopPatrol) 1 else 0)
         }
 
         val finalId = if (existingId != null && existingId > 0L) {
@@ -396,6 +403,14 @@ class GiftBagDatabase(context: Context) :
         writableDatabase.update(TABLE_ROOMS, values, "$COL_ID = ?", arrayOf(roomId.toString()))
     }
 
+    fun setRoomLoopPatrolEnabled(roomId: Long, enabled: Boolean, now: Long = System.currentTimeMillis()) {
+        val values = ContentValues().apply {
+            put(COL_LOOP_PATROL_ENABLED, if (enabled) 1 else 0)
+            put(COL_UPDATED_AT, now)
+        }
+        writableDatabase.update(TABLE_ROOMS, values, "$COL_ID = ?", arrayOf(roomId.toString()))
+    }
+
     fun updateRoomRoi(roomId: Long, roi: NormalizedRect?, now: Long = System.currentTimeMillis()) {
         val values = ContentValues().apply {
             putRoi(roi)
@@ -546,6 +561,7 @@ class GiftBagDatabase(context: Context) :
         val linkExpiredIdx = getColumnIndex(COL_LINK_EXPIRED)
         val hostSecUidIdx = getColumnIndex(COL_HOST_SEC_UID)
         val lastPrizeIdx = getColumnIndex(COL_LAST_PRIZE_NAME)
+        val loopPatrolIdx = getColumnIndex(COL_LOOP_PATROL_ENABLED)
         val linkUpdatedAt = if (linkUpdatedIdx >= 0) getLong(linkUpdatedIdx) else updatedAt
         val linkExpired = if (linkExpiredIdx >= 0) getInt(linkExpiredIdx) != 0 else false
         val hostSecUserId = if (hostSecUidIdx >= 0 && !isNull(hostSecUidIdx)) {
@@ -558,6 +574,7 @@ class GiftBagDatabase(context: Context) :
         } else {
             null
         }
+        val loopPatrolEnabled = if (loopPatrolIdx >= 0) getInt(loopPatrolIdx) != 0 else false
         return Room(
             id = getLong(getColumnIndexOrThrow(COL_ID)),
             name = getString(getColumnIndexOrThrow(COL_NAME)),
@@ -572,6 +589,7 @@ class GiftBagDatabase(context: Context) :
             linkExpired = linkExpired,
             hostSecUserId = hostSecUserId,
             lastPrizeName = lastPrizeName,
+            loopPatrolEnabled = loopPatrolEnabled,
         )
     }
 
@@ -596,9 +614,9 @@ class GiftBagDatabase(context: Context) :
 
     companion object {
         private const val DB_NAME = "gift_bag_reminder.db"
-        private const val DB_VERSION = 4
+        internal const val DB_VERSION = 5
 
-        private const val TABLE_ROOMS = "rooms"
+        internal const val TABLE_ROOMS = "rooms"
         private const val TABLE_EVENTS = "gift_events"
 
         private const val COL_ID = "id"
@@ -613,6 +631,10 @@ class GiftBagDatabase(context: Context) :
         private const val COL_LINK_EXPIRED = "link_expired"
         private const val COL_HOST_SEC_UID = "host_sec_uid"
         private const val COL_LAST_PRIZE_NAME = "last_prize_name"
+        internal const val COL_LOOP_PATROL_ENABLED = "loop_patrol_enabled"
+
+        internal const val MIGRATION_4_TO_5_SQL =
+            "ALTER TABLE $TABLE_ROOMS ADD COLUMN $COL_LOOP_PATROL_ENABLED INTEGER NOT NULL DEFAULT 0"
 
         private const val COL_ROOM_ID = "room_id"
         private const val COL_OBSERVED_AT = "observed_at"

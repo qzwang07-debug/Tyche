@@ -203,7 +203,7 @@ class FloatingTickerPolicyTest {
                 afkOverlayActive = true,
                 afkPeekVisible = false,
                 afkAutoLockPending = false,
-                afkRemainingUntilLockMs = rem + 6_000L,
+                afkRemainingUntilLockMs = rem + 2_000L,
                 isEdgeTucked = true,
                 hasActiveCountdown = true,
                 fastestRemainingMs = rem,
@@ -244,5 +244,44 @@ class FloatingTickerPolicyTest {
             "Expected <= 12 tucked wakeups across 9 min (vs 2700 legacy), got $tuckedWakeups",
             tuckedWakeups <= 12,
         )
+    }
+
+    @Test
+    fun wakesForActivePatrolAndUpcomingLoopSettleWhileReturningToZeroHzWhenIdle() {
+        // Active patrol in OLED AFK mode ticks at 1Hz for capsule/timer & timeout transitions
+        val delayAfkPatrol = FloatingTickerPolicy.computeNextDelayMs(
+            powerSavingMode = true,
+            afkOverlayActive = true,
+            afkPeekVisible = false,
+            afkAutoLockPending = false,
+            afkRemainingUntilLockMs = null,
+            isEdgeTucked = true,
+            hasActiveCountdown = false,
+            fastestRemainingMs = null,
+            nextDueTriggerDelayMs = null,
+            hasTransientSession = false,
+            isRoomListOrSubOrbOpen = false,
+            hasActivePatrol = true,
+            nextPatrolWakeDelayMs = null,
+        )
+        assertEquals(FloatingTickerPolicy.PATROL_ACTIVE_TICK_MS, delayAfkPatrol)
+
+        // No active countdown yet, but a triggered loop room settles in 7,500ms -> event-driven wake!
+        val delaySettleWake = FloatingTickerPolicy.computeNextDelayMs(
+            powerSavingMode = true,
+            afkOverlayActive = false,
+            afkPeekVisible = false,
+            afkAutoLockPending = false,
+            afkRemainingUntilLockMs = null,
+            isEdgeTucked = true,
+            hasActiveCountdown = false,
+            fastestRemainingMs = null,
+            nextDueTriggerDelayMs = null,
+            hasTransientSession = false,
+            isRoomListOrSubOrbOpen = false,
+            hasActivePatrol = false,
+            nextPatrolWakeDelayMs = 7_500L,
+        )
+        assertEquals(7_500L, delaySettleWake)
     }
 }

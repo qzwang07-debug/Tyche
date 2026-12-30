@@ -10,6 +10,7 @@ import com.example.giftbag.automation.GiftAccessibilityService
 import com.example.giftbag.data.GiftBagRepository
 import com.example.giftbag.data.Room
 import com.example.giftbag.data.ShareLinkParser
+import com.example.giftbag.patrol.LoopPatrolCoordinator
 import com.example.giftbag.scheduler.GiftScheduler
 import com.example.giftbag.scheduler.JumpProtectionStore
 import java.util.concurrent.Executors
@@ -58,6 +59,7 @@ object DouyinLauncher {
         if (!isInstalled(context)) return LaunchResult.NotInstalled
         return runCatching {
             context.startActivity(intent(cleanUrl))
+            LoopPatrolCoordinator.notifyForegroundRoomByUrl(context, cleanUrl)
             val nowElapsed = SystemClock.elapsedRealtime()
             val nowWall = System.currentTimeMillis()
             if (checkBroadcastEnded) {

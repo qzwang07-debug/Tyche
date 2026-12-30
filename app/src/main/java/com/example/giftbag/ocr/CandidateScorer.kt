@@ -43,6 +43,7 @@ object CandidateScorer {
         }
         val hasSuperGiftSheet = boxes.any { box ->
             box.bounds.centerY >= 0.46f &&
+                !box.text.contains("超级福袋助手") &&
                 superGiftSheetKeywords.any { kw -> box.text.contains(kw) }
         }
 

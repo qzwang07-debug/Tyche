@@ -88,6 +88,7 @@ fun SettingsScreen(
     onLeadSecondsChange: (Int) -> Unit,
     onNotificationChange: (Boolean) -> Unit,
     onForceJumpChange: (Boolean) -> Unit,
+    onLoopPatrolChange: (Boolean) -> Unit,
     onSendTestNotification: () -> Unit,
     onFloatingTriggerChange: (Boolean) -> Unit,
     onFloatingAutoHideChange: (FloatingOrbAutoHideOption) -> Unit,
@@ -172,6 +173,13 @@ fun SettingsScreen(
                         title = "到点强制跳转",
                         trailing = {
                             AppSwitch(checked = settings.forceJumpEnabled, onCheckedChange = onForceJumpChange)
+                        },
+                    )
+                    AppInsetDivider()
+                    AppListRow(
+                        title = "循环巡检模式",
+                        trailing = {
+                            AppSwitch(checked = settings.loopPatrolEnabled, onCheckedChange = onLoopPatrolChange)
                         },
                     )
                     AppInsetDivider()

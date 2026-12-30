@@ -66,7 +66,7 @@ class GiftQueuePlannerTest {
     }
 
     @Test
-    fun honorsLeadOverrideAndFindsSimultaneousDueItems() {
+    fun honorsLeadOverrideAndOrdersSimultaneousDueItemsByEarliestDrawFirst() {
         val rooms = listOf(
             entry(1, "OverrideLongLead", priority = 2, remainingSec = 15, leadOverride = 15),
             entry(2, "DueNowA", priority = 5, remainingSec = 5, leadOverride = 5),
@@ -74,7 +74,8 @@ class GiftQueuePlannerTest {
             entry(4, "Future", priority = 1, remainingSec = 60),
         )
         val due = GiftQueuePlanner.findDueItems(rooms, AppSettings(defaultLeadSeconds = 5), 10_000L, 100_000L)
-        assertEquals(listOf("DueNowB", "OverrideLongLead", "DueNowA"), due.map { it.room.name })
+        // Earliest-drawing rooms (5s) MUST execute before later-drawing (15s) even when 15s has higher priority
+        assertEquals(listOf("DueNowB", "DueNowA", "OverrideLongLead"), due.map { it.room.name })
     }
 
     @Test
@@ -130,14 +131,14 @@ class GiftQueuePlannerTest {
         assertEquals(listOf("RoomA"), dueAt60.map { it.room.name })
         assertEquals(ForceJumpDecision.JumpNow, GiftQueuePlanner.decideForceJump(dueAt60[0], null, nowElapsed = 60_000L))
 
-        // Room A is now protected until 110s + 6s settlement = 116s
+        // Room A is now protected until 110s + 2s settlement = 112s
         val protectionA = ActiveJumpProtection(
             roomId = 1L,
             drawElapsedMs = 110_000L,
             protectedUntilElapsedMs = 110_000L + GiftQueuePlanner.POST_DRAW_SETTLE_MS,
         )
 
-        // 5 seconds later (t = 65s): Room B's 50s alarm fires -> MUST NOT steal jump or relay!
+        // 5 seconds later (t = 65s): Room B draws at 115s -> 115s - 112s = 3s (< 3.5s min) -> MUST NOT steal or relay!
         val dueAt65 = GiftQueuePlanner.findDueItems(
             rooms = listOf(roomB),
             settings = settings,
@@ -150,33 +151,94 @@ class GiftQueuePlannerTest {
         assertTrue(decisionB is ForceJumpDecision.NotifyOnlyTooClose)
         assertEquals(5_000L, (decisionB as ForceJumpDecision.NotifyOnlyTooClose).drawGapMillis)
 
-        // 8s gap (still only 2s left after 6s settle < 4s min) -> also NotifyOnlyTooClose
-        val roomB8 = entry(3, "RoomB8", priority = 5, remainingSec = 108, observedElapsed = 10_000L, observedWall = 100_000L)
-        val dueB8 = GiftQueuePlanner.findDueItems(
-            rooms = listOf(roomB8),
+        // 7s gap (117s - 112s = 5s >= 3.5s min) -> CAN relay cleanly after 2s settlement!
+        val roomB7 = entry(3, "RoomB7", priority = 5, remainingSec = 107, observedElapsed = 10_000L, observedWall = 100_000L)
+        val dueB7 = GiftQueuePlanner.findDueItems(
+            rooms = listOf(roomB7),
             settings = settings,
-            nowElapsed = 68_000L,
-            nowWall = 158_000L,
+            nowElapsed = 67_000L,
+            nowWall = 157_000L,
             activeProtectedUntilElapsed = protectionA.protectedUntilElapsedMs,
         )
-        val decisionB8 = GiftQueuePlanner.decideForceJump(dueB8[0], protectionA, nowElapsed = 68_000L)
-        assertTrue(decisionB8 is ForceJumpDecision.NotifyOnlyTooClose)
-        assertEquals(8_000L, (decisionB8 as ForceJumpDecision.NotifyOnlyTooClose).drawGapMillis)
+        val decisionB7 = GiftQueuePlanner.decideForceJump(dueB7[0], protectionA, nowElapsed = 67_000L)
+        assertTrue(decisionB7 is ForceJumpDecision.DeferRelay)
+        assertEquals(112_000L, (decisionB7 as ForceJumpDecision.DeferRelay).relayAtElapsedMs)
+        assertEquals(5_000L, decisionB7.remainingAtRelayMs)
+    }
+
+    @Test
+    fun sequentialRelay25To32To39JumpsEveryRoomWithoutSkippingMiddleRoom() {
+        // User regression scenario: Room25 draws at t=25s, Room32 at t=32s, Room39 at t=39s (lead = 50s).
+        // With 2s post-draw settlement + earliest-draw sorting, it MUST jump 25 -> 32 -> 39 in order!
+        val settings = AppSettings(defaultLeadSeconds = 50, forceJumpEnabled = true)
+        val r25 = entry(1, "Room25", priority = 5, remainingSec = 25, observedElapsed = 0L, observedWall = 100_000L)
+        val r32 = entry(2, "Room32", priority = 5, remainingSec = 32, observedElapsed = 0L, observedWall = 100_000L)
+        val r39 = entry(3, "Room39", priority = 1, remainingSec = 39, observedElapsed = 0L, observedWall = 100_000L)
+
+        // At t = 0s: all 3 are inside 50s lead window -> due order MUST be [Room25, Room32, Room39]
+        val dueAt0 = GiftQueuePlanner.findDueItems(listOf(r39, r32, r25), settings, nowElapsed = 0L, nowWall = 100_000L)
+        assertEquals(listOf("Room25", "Room32", "Room39"), dueAt0.map { it.room.name })
+
+        // Room25 jumps immediately -> protected until 25 + 2 = 27s
+        assertEquals(ForceJumpDecision.JumpNow, GiftQueuePlanner.decideForceJump(dueAt0[0], null, nowElapsed = 0L))
+        val prot25 = ActiveJumpProtection(roomId = 1L, drawElapsedMs = 25_000L, protectedUntilElapsedMs = 27_000L)
+
+        // Room32 (5s left after 27s) -> DeferRelay(27s) (NOT skipped!)
+        val dec32 = GiftQueuePlanner.decideForceJump(dueAt0[1], prot25, nowElapsed = 0L)
+        assertTrue(dec32 is ForceJumpDecision.DeferRelay)
+        assertEquals(27_000L, (dec32 as ForceJumpDecision.DeferRelay).relayAtElapsedMs)
+
+        // Room39 (12s left after 27s) -> DeferRelay(27s)
+        val dec39 = GiftQueuePlanner.decideForceJump(dueAt0[2], prot25, nowElapsed = 0L)
+        assertTrue(dec39 is ForceJumpDecision.DeferRelay)
+
+        // Even if Room32 is RELAY_PENDING while Room39 is still SCHEDULED (alarmAt = 39 - 50 = -11s < 27s!),
+        // at t = 27s Room32 MUST STILL sort and jump BEFORE Room39!
+        val r32Relay = entry(2, "Room32", priority = 5, remainingSec = 32, observedElapsed = 0L, observedWall = 100_000L, status = EventStatus.RELAY_PENDING)
+        val r39Sched = entry(3, "Room39", priority = 1, remainingSec = 39, observedElapsed = 0L, observedWall = 100_000L, status = EventStatus.SCHEDULED)
+        val dueAt27 = GiftQueuePlanner.findDueItems(
+            rooms = listOf(r39Sched, r32Relay),
+            settings = settings,
+            nowElapsed = 27_000L,
+            nowWall = 127_000L,
+            activeProtectedUntilElapsed = prot25.protectedUntilElapsedMs,
+        )
+        assertEquals(listOf("Room32", "Room39"), dueAt27.map { it.room.name })
+        assertEquals(ForceJumpDecision.JumpNow, GiftQueuePlanner.decideForceJump(dueAt27[0], prot25, nowElapsed = 27_000L))
+
+        // Room32 jumps -> protected until 32 + 2 = 34s -> Room39 defers cleanly to 34s with 5s left!
+        val prot32 = ActiveJumpProtection(roomId = 2L, drawElapsedMs = 32_000L, protectedUntilElapsedMs = 34_000L)
+        val dec39After32 = GiftQueuePlanner.decideForceJump(dueAt27[1], prot32, nowElapsed = 27_000L)
+        assertTrue(dec39After32 is ForceJumpDecision.DeferRelay)
+        assertEquals(34_000L, (dec39After32 as ForceJumpDecision.DeferRelay).relayAtElapsedMs)
+        assertEquals(5_000L, dec39After32.remainingAtRelayMs)
+
+        // At t = 34s -> Room39 jumps!
+        val r39Relay = entry(3, "Room39", priority = 1, remainingSec = 39, observedElapsed = 0L, observedWall = 100_000L, status = EventStatus.RELAY_PENDING)
+        val dueAt34 = GiftQueuePlanner.findDueItems(
+            rooms = listOf(r39Relay),
+            settings = settings,
+            nowElapsed = 34_000L,
+            nowWall = 134_000L,
+            activeProtectedUntilElapsed = prot32.protectedUntilElapsedMs,
+        )
+        assertEquals(listOf("Room39"), dueAt34.map { it.room.name })
+        assertEquals(ForceJumpDecision.JumpNow, GiftQueuePlanner.decideForceJump(dueAt34[0], prot32, nowElapsed = 34_000L))
     }
 
     @Test
     fun strategyBRelaysAfterPreviousDrawSettlesAndChainsMultipleRooms() {
-        // lead = 50s; Room A draws at 110s (protected until 116s), Room B at 130s, Room C at 148s.
+        // lead = 50s; Room A draws at 110s (protected until 112s), Room B at 130s, Room C at 148s.
         val settings = AppSettings(defaultLeadSeconds = 50, forceJumpEnabled = true)
         val protectionA = ActiveJumpProtection(
             roomId = 1L,
             drawElapsedMs = 110_000L,
-            protectedUntilElapsedMs = 116_000L,
+            protectedUntilElapsedMs = 112_000L,
         )
         val roomB = entry(2, "RoomB", priority = 5, remainingSec = 120, observedElapsed = 10_000L, observedWall = 100_000L)
         val roomC = entry(3, "RoomC", priority = 1, remainingSec = 138, observedElapsed = 10_000L, observedWall = 100_000L)
 
-        // At t = 80s (50s before Room B draws at 130s): A is protected -> B defers to 116s with 14s left
+        // At t = 80s (50s before Room B draws at 130s): A is protected -> B defers to 112s with 18s left
         val dueAt80 = GiftQueuePlanner.findDueItems(
             rooms = listOf(roomB, roomC),
             settings = settings,
@@ -187,40 +249,40 @@ class GiftQueuePlannerTest {
         assertEquals(listOf("RoomB"), dueAt80.map { it.room.name })
         val deferB = GiftQueuePlanner.decideForceJump(dueAt80[0], protectionA, nowElapsed = 80_000L)
         assertTrue(deferB is ForceJumpDecision.DeferRelay)
-        assertEquals(116_000L, (deferB as ForceJumpDecision.DeferRelay).relayAtElapsedMs)
-        assertEquals(14_000L, deferB.remainingAtRelayMs)
+        assertEquals(112_000L, (deferB as ForceJumpDecision.DeferRelay).relayAtElapsedMs)
+        assertEquals(18_000L, deferB.remainingAtRelayMs)
 
         // Mark both B and C as RELAY_PENDING
         val relayB = entry(2, "RoomB", priority = 5, remainingSec = 120, observedElapsed = 10_000L, observedWall = 100_000L, status = EventStatus.RELAY_PENDING)
         val relayC = entry(3, "RoomC", priority = 1, remainingSec = 138, observedElapsed = 10_000L, observedWall = 100_000L, status = EventStatus.RELAY_PENDING)
 
-        // At t = 115.2s (before A settles at 116s): RELAY_PENDING must NOT trigger early despite 1500ms tolerance
+        // At t = 111.2s (before A settles at 112s): RELAY_PENDING must NOT trigger early despite 1500ms tolerance
         val notDueYet = GiftQueuePlanner.findDueItems(
             rooms = listOf(relayB, relayC),
             settings = settings,
-            nowElapsed = 115_200L,
-            nowWall = 205_200L,
+            nowElapsed = 111_200L,
+            nowWall = 201_200L,
             activeProtectedUntilElapsed = protectionA.protectedUntilElapsedMs,
         )
         assertTrue(notDueYet.isEmpty())
 
-        // At t = 116s (A finished drawing + 6s settle): B jumps BEFORE C (sooner draw 130s < 148s even though C has higher priority)
-        val dueAt116 = GiftQueuePlanner.findDueItems(
+        // At t = 112s (A finished drawing + 2s settle): B jumps BEFORE C (sooner draw 130s < 148s even though C has higher priority)
+        val dueAt112 = GiftQueuePlanner.findDueItems(
             rooms = listOf(relayB, relayC),
             settings = settings,
-            nowElapsed = 116_000L,
-            nowWall = 206_000L,
+            nowElapsed = 112_000L,
+            nowWall = 202_000L,
             activeProtectedUntilElapsed = protectionA.protectedUntilElapsedMs,
         )
-        assertEquals(listOf("RoomB", "RoomC"), dueAt116.map { it.room.name })
-        assertEquals(ForceJumpDecision.JumpNow, GiftQueuePlanner.decideForceJump(dueAt116[0], protectionA, nowElapsed = 116_000L))
+        assertEquals(listOf("RoomB", "RoomC"), dueAt112.map { it.room.name })
+        assertEquals(ForceJumpDecision.JumpNow, GiftQueuePlanner.decideForceJump(dueAt112[0], protectionA, nowElapsed = 112_000L))
 
-        // Once B jumps, protection advances to B's 130s + 6s = 136s -> C defers to 136s with 12s left!
-        val protectionB = ActiveJumpProtection(roomId = 2L, drawElapsedMs = 130_000L, protectedUntilElapsedMs = 136_000L)
-        val deferC = GiftQueuePlanner.decideForceJump(dueAt116[1], protectionB, nowElapsed = 116_000L)
+        // Once B jumps, protection advances to B's 130s + 2s = 132s -> C defers to 132s with 16s left!
+        val protectionB = ActiveJumpProtection(roomId = 2L, drawElapsedMs = 130_000L, protectedUntilElapsedMs = 132_000L)
+        val deferC = GiftQueuePlanner.decideForceJump(dueAt112[1], protectionB, nowElapsed = 112_000L)
         assertTrue(deferC is ForceJumpDecision.DeferRelay)
-        assertEquals(136_000L, (deferC as ForceJumpDecision.DeferRelay).relayAtElapsedMs)
-        assertEquals(12_000L, deferC.remainingAtRelayMs)
+        assertEquals(132_000L, (deferC as ForceJumpDecision.DeferRelay).relayAtElapsedMs)
+        assertEquals(16_000L, deferC.remainingAtRelayMs)
     }
 
     @Test

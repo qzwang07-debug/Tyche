@@ -49,7 +49,15 @@ fun RoomEditorScreen(
     existingRoom: Room?,
     defaultLeadSeconds: Int,
     contentPadding: PaddingValues,
-    onSave: (id: Long?, name: String, url: String, enabled: Boolean, priority: Int, leadOverride: Int?) -> Unit,
+    onSave: (
+        id: Long?,
+        name: String,
+        url: String,
+        enabled: Boolean,
+        priority: Int,
+        leadOverride: Int?,
+        loopPatrolEnabled: Boolean,
+    ) -> Unit,
     onClearSavedRoi: (Long) -> Unit,
     onCancel: () -> Unit,
 ) {
@@ -57,6 +65,7 @@ fun RoomEditorScreen(
     var rawUrlInput by remember(existingRoom?.id) { mutableStateOf(existingRoom?.url ?: "") }
     var name by remember(existingRoom?.id) { mutableStateOf(existingRoom?.name ?: "") }
     var enabled by remember(existingRoom?.id) { mutableStateOf(existingRoom?.enabled ?: true) }
+    var loopPatrolEnabled by remember(existingRoom?.id) { mutableStateOf(existingRoom?.loopPatrolEnabled ?: false) }
     var priority by remember(existingRoom?.id) { mutableIntStateOf(existingRoom?.priority ?: 5) }
     var useCustomLead by remember(existingRoom?.id) { mutableStateOf(existingRoom?.leadSecondsOverride != null) }
     var leadOverride by remember(existingRoom?.id) {
@@ -127,6 +136,16 @@ fun RoomEditorScreen(
             AppListRow(
                 title = "启用",
                 trailing = { AppSwitch(checked = enabled, onCheckedChange = { enabled = it }) },
+            )
+            AppInsetDivider()
+            AppListRow(
+                title = "加入循环巡检",
+                trailing = {
+                    AppSwitch(
+                        checked = loopPatrolEnabled,
+                        onCheckedChange = { loopPatrolEnabled = it },
+                    )
+                },
             )
             AppInsetDivider()
             Column(
@@ -213,6 +232,7 @@ fun RoomEditorScreen(
                         enabled,
                         priority,
                         if (useCustomLead) leadOverride else null,
+                        loopPatrolEnabled,
                     )
                 },
                 modifier = Modifier.weight(1f),
