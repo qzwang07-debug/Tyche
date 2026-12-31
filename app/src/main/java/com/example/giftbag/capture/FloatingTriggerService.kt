@@ -149,6 +149,10 @@ class FloatingTriggerService : Service() {
 
     private var roiOverlayContainer: FrameLayout? = null
     private var afkOverlayRoot: FrameLayout? = null
+    // True ONLY after user manually tapped 「息屏」 (and until manual unlock / manual capture / stop service).
+    // While true, loop work or pending queue lifts black to bright screen; once queue is empty and no active
+    // recognition/participation remains, pure-black AFK re-engages. Never auto-enabled without manual tap.
+    private var manualAfkStandbyArmed: Boolean = false
     private var afkOverlayParams: WindowManager.LayoutParams? = null
     private var afkHudContainer: LinearLayout? = null
     private var afkClockTv: TextView? = null
@@ -316,8 +320,9 @@ class FloatingTriggerService : Service() {
                 val fastest = sortedQueue.firstOrNull {
                     it.rowState == QueueRowState.ACTIVE_SCHEDULED || it.rowState == QueueRowState.PAUSED
                 }
+                val afkActiveNow = afkOverlayRoot != null
                 var afkRemainingUntilLockMs: Long? = null
-                if (inAfk) {
+                if (afkActiveNow) {
                     afkRemainingUntilLockMs = evaluateAfkAutoLock(nowElapsed, nowWall, patrolState.hasActivePatrolWork)
                     if (afkPeekVisible) {
                         updateAfkHudContent(nowElapsed, nowWall)
@@ -331,7 +336,7 @@ class FloatingTriggerService : Service() {
 
                 FloatingTickerPolicy.computeNextDelayMs(
                     powerSavingMode = powerSaving,
-                    afkOverlayActive = inAfk,
+                    afkOverlayActive = afkActiveNow,
                     afkPeekVisible = afkPeekVisible,
                     afkAutoLockPending = afkLockPending,
                     afkRemainingUntilLockMs = afkRemainingUntilLockMs,
@@ -341,7 +346,7 @@ class FloatingTriggerService : Service() {
                     nextDueTriggerDelayMs = nextDueTriggerDelayMs,
                     hasTransientSession = hasTransient,
                     isRoomListOrSubOrbOpen = roomListDialog != null || subOrbOverlayRoot != null,
-                    hasActivePatrol = patrolState.hasActivePatrolWork,
+                    hasActivePatrol = patrolState.hasActivePatrolWork || manualAfkStandbyArmed,
                     nextPatrolWakeDelayMs = nextPatrolWakeDelayMs,
                 )
             } finally {
@@ -400,6 +405,7 @@ class FloatingTriggerService : Service() {
         serviceScope.launch {
             MonitorSessionBus.state.collectLatest { state ->
                 currentState = state
+                syncLoopPatrolAfkOverlay(SystemClock.elapsedRealtime())
                 updateSpinAnimation(state)
                 if (state is MonitorSessionState.Scanning ||
                     state is MonitorSessionState.AutoFetchingLink ||
@@ -428,7 +434,6 @@ class FloatingTriggerService : Service() {
                 if (!settings.loopPatrolEnabled || (settings.loopPatrolEnabled && !prevLoopEnabled)) {
                     afkAutoSuppressedForLoopSession = false
                 }
-                maybeAutoEnterAfkForLoopPatrol(SystemClock.elapsedRealtime())
                 val darkNow = isDarkOverlay()
                 val powerSavingNow = settings.powerSavingModeEnabled
                 if (settings.floatingTriggerEnabled && orbDialog == null) {
@@ -540,30 +545,75 @@ class FloatingTriggerService : Service() {
     }
 
     /**
-     * During active loop patrol / auto-participation phases, remove the pure-black AFK window entirely
-     * so screenshots and gesture taps run directly against Douyin with zero brightness/overlay flicker.
-     * Re-engages AFK via [maybeAutoEnterAfkForLoopPatrol] once patrol returns to idle/paused.
+     * AFK pure-black is MANUAL ONLY (entered solely by tapping the orb's 「息屏」 sub-orb; never auto-entered).
+     * It is lifted (and NEVER auto re-applied) during active loop participation (anti-flicker) or while a
+     * manual capture session is running so screenshots and confirmation UI work on a bright screen.
      * Must be called on main thread.
      */
+    @Suppress("UNUSED_PARAMETER")
     private fun syncLoopPatrolAfkOverlay(nowElapsed: Long) {
-        val pauseForPatrol = AfkPatrolPausePolicy.shouldPauseForActivePatrol(
+        // Manual capture session always wins: bright screen while collecting/scanning, and exits
+        // manual 息屏 standby until the user taps 「息屏」 again.
+        val manualSessionActive = currentState !is MonitorSessionState.Idle ||
+            MonitorSessionBus.state.value !is MonitorSessionState.Idle ||
+            AccessibilityQuickCaptureRunner.isRunning()
+        if (manualSessionActive) {
+            manualAfkStandbyArmed = false
+            if (afkOverlayRoot != null) {
+                dismissAfkOverlay(restoreOrb = true)
+                android.util.Log.i("TychePatrol", "Manual AFK dismissed for manual capture session")
+            }
+            ensureOrbVisibleWhenScreenOn()
+            return
+        }
+
+        val keepBrightForLoopWork = AfkPatrolPausePolicy.shouldKeepBrightForLoopWork(
             loopPatrolEnabled = currentSettings.loopPatrolEnabled,
             phase = currentPatrolState.phase,
             activeRoomId = currentPatrolState.activeRoomId,
+            pendingCount = currentPatrolState.pendingCount,
         )
-        if (pauseForPatrol) {
-            if (afkOverlayRoot != null) {
-                dismissAfkOverlay(restoreOrb = false)
+
+        // Pure-black screen can ONLY exist under a manual 息屏 session with no loop work / no pending queue.
+        val wantBlack = manualAfkStandbyArmed && !keepBrightForLoopWork
+        if (wantBlack) {
+            if (afkOverlayRoot == null) {
+                if (!Settings.canDrawOverlays(this)) return
+                showAfkBlackScreenOverlay()
                 android.util.Log.i(
                     "TychePatrol",
-                    "AFK black overlay paused during active patrol participation room=${currentPatrolState.activeRoomId}",
+                    "Manual AFK pure-black engaged/resumed (standby armed, phase=${currentPatrolState.phase}, pending=${currentPatrolState.pendingCount})",
                 )
+            } else {
+                syncAfkOverlayTransparency()
             }
             syncPatrolCapsuleUi()
             return
         }
-        syncAfkOverlayTransparency()
-        maybeAutoEnterAfkForLoopPatrol(nowElapsed)
+
+        // Otherwise always stay bright: never auto-cover black when user hasn't manually armed 息屏.
+        if (afkOverlayRoot != null) {
+            dismissAfkOverlay(restoreOrb = true, preserveManualStandby = manualAfkStandbyArmed)
+            android.util.Log.i(
+                "TychePatrol",
+                "Manual AFK lifted for bright state (armed=$manualAfkStandbyArmed, phase=${currentPatrolState.phase}, pending=${currentPatrolState.pendingCount})",
+            )
+        }
+        ensureOrbVisibleWhenScreenOn()
+        syncPatrolCapsuleUi()
+    }
+
+    private fun ensureOrbVisibleWhenScreenOn() {
+        if (afkOverlayRoot == null &&
+            currentSettings.floatingTriggerEnabled &&
+            orbDialog != null &&
+            roiOverlayContainer == null &&
+            subOrbOverlayRoot == null &&
+            roomListDialog == null
+        ) {
+            // Restores VISIBLE if an AFK cycle previously hid the orb; also prevents 'orb disappeared after draw'.
+            setOrbVisible(true)
+        }
     }
 
     private fun isDarkOverlay(): Boolean = when (currentSettings.themeMode) {
@@ -1181,6 +1231,10 @@ class FloatingTriggerService : Service() {
     }
 
     private fun triggerCaptureOrStopOrClipboard() {
+        // Manual capture must never run behind AFK black overlay: lift it synchronously BEFORE capture starts.
+        if (afkOverlayRoot != null) {
+            dismissAfkOverlay(restoreOrb = true)
+        }
         when (currentState) {
             is MonitorSessionState.Scanning,
             is MonitorSessionState.AutoFetchingLink,
@@ -1388,7 +1442,10 @@ class FloatingTriggerService : Service() {
         afkOrb.setOnClickListener {
             if (!wheelOpened) return@setOnClickListener
             dismissSubOrbMenu(scheduleHide = false, animate = false)
-            showAfkBlackScreenOverlay()
+            // Enter manual 息屏 standby: covers pure black immediately if idle/no queue, or keeps bright for
+            // ongoing queue/participation and covers black once no queue & participation is done.
+            manualAfkStandbyArmed = true
+            syncLoopPatrolAfkOverlay(SystemClock.elapsedRealtime())
         }
 
         captureOrb.setOnClickListener {
@@ -2257,28 +2314,6 @@ class FloatingTriggerService : Service() {
         orbView = null
     }
 
-    /** Loop patrol default-enables OLED AFK pure-black mode while Douyin is foreground (no extra switch). */
-    private fun maybeAutoEnterAfkForLoopPatrol(nowElapsed: Long) {
-        if (AfkPatrolPausePolicy.shouldPauseForActivePatrol(
-                currentSettings.loopPatrolEnabled,
-                currentPatrolState.phase,
-                currentPatrolState.activeRoomId,
-            )
-        ) {
-            return
-        }
-        if (!currentSettings.loopPatrolEnabled || afkOverlayRoot != null || afkAutoSuppressedForLoopSession) return
-        if (nowElapsed - afkAutoOpenLastCheckElapsedMs < 2_000L) return
-        afkAutoOpenLastCheckElapsedMs = nowElapsed
-        if (!Settings.canDrawOverlays(this)) return
-        val a11y = GiftAccessibilityService.instance ?: return
-        val inLiveRoom = runCatching { a11y.isDouyinLiveRoomOnScreen() }.getOrDefault(false)
-        if (inLiveRoom) {
-            android.util.Log.i("TychePatrol", "AFK black overlay auto-entered for loop patrol")
-            showAfkBlackScreenOverlay()
-        }
-    }
-
     @SuppressLint("ClickableViewAccessibility")
     private fun showAfkBlackScreenOverlay() {
         if (afkOverlayRoot != null || !Settings.canDrawOverlays(this)) return
@@ -2425,8 +2460,9 @@ class FloatingTriggerService : Service() {
                     val dx = abs(event.rawX - downX)
                     if (draggingUp && dy >= unlockThresholdPx && dy > dx * 1.15f) {
                         view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                        // Manual unlock: don't immediately re-cover the user's screen for this loop session.
+                        // Manual unlock: exit manual 息屏 standby entirely so it never re-covers without another manual tap.
                         afkAutoSuppressedForLoopSession = true
+                        manualAfkStandbyArmed = false
                         dismissAfkOverlay(restoreOrb = true)
                     } else if (!draggingUp && abs(dy) <= tapSlopPx && dx <= tapSlopPx) {
                         peekAfkHud(durationMs = AFK_PEEK_DURATION_MS)
@@ -2831,7 +2867,10 @@ class FloatingTriggerService : Service() {
         }
     }
 
-    private fun dismissAfkOverlay(restoreOrb: Boolean) {
+    private fun dismissAfkOverlay(restoreOrb: Boolean, preserveManualStandby: Boolean = false) {
+        if (!preserveManualStandby) {
+            manualAfkStandbyArmed = false
+        }
         handler.removeCallbacks(afkFadeOutRunnable)
         handler.removeCallbacks(afkReassertRunnable)
         handler.removeCallbacks(afkPostLockDismissRunnable)

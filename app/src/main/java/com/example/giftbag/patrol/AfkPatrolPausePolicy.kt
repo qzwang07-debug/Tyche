@@ -23,6 +23,31 @@ object AfkPatrolPausePolicy {
         return phase in PAUSE_AFK_PHASES
     }
 
+    /**
+     * Within a user-started manual 「息屏」 standby session, keep screen BRIGHT while loop patrol has
+     * work to do on screen: identifying/watching badge, participating, or having pending queued loop rooms.
+     * Once queue is empty and participation/advance finished (or loop disabled), returns false so manual
+     * 息屏 black can be engaged/resumed.
+     */
+    fun shouldKeepBrightForLoopWork(
+        loopPatrolEnabled: Boolean,
+        phase: PatrolPhase,
+        activeRoomId: Long?,
+        pendingCount: Int,
+    ): Boolean {
+        if (!loopPatrolEnabled) return false
+        if (pendingCount > 0) return true
+        if (activeRoomId == null) return false
+        return phase in KEEP_BRIGHT_PHASES
+    }
+
+    private val KEEP_BRIGHT_PHASES = setOf(
+        PatrolPhase.WATCHING_BADGE,
+        PatrolPhase.BADGE_DETECTED,
+        PatrolPhase.CAPTURING_SHEET,
+        PatrolPhase.WAITING_TASK_DONE,
+    )
+
     private val PAUSE_AFK_PHASES = setOf(
         PatrolPhase.WATCHING_BADGE,
         PatrolPhase.BADGE_DETECTED,

@@ -389,6 +389,19 @@ object DouyinVisualLocator {
         return compact == "已参与" || compact == "已参与抽奖"
     }
 
+    /**
+     * True when outer badge strip contains a 「已参与」 pill WITHOUT any unparticipated 「待参与」 pill.
+     * If both appear (e.g. two badges side by side), conservatively returns false so 待参与 is not skipped.
+     */
+    fun isOuterBadgeAlreadyParticipatedOcr(boxes: List<OcrTextBox>): Boolean {
+        if (boxes.isEmpty()) return false
+        val hasParticipated = boxes.any { box ->
+            box.bounds.centerX <= 0.40f && matchesParticipatedOuterPill(box.text)
+        }
+        if (!hasParticipated) return false
+        return boxes.none { box -> matchesPendingParticipationLabel(box.text) }
+    }
+
     const val MIN_FRESH_OUTER_BADGE_SECONDS = 15
     const val MIN_OUTER_BADGE_COLOR_HINT = 0.28f
 

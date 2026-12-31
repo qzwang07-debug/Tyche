@@ -42,6 +42,7 @@ class LoopPatrolEngine {
     private val consecutiveNavFailures = mutableMapOf<Long, Int>()
     private val hibernatedRoomIds = mutableSetOf<Long>()
     private val taskDoneCooldownUntilMs = mutableMapOf<Long, Long>()
+    private val participatedSkipUntilMs = mutableMapOf<Long, Long>()
     private val enqueuedEventIds = mutableSetOf<Long>()
 
     private var active: ActivePatrolRoom? = null
@@ -277,6 +278,33 @@ class LoopPatrolEngine {
         return true
     }
 
+    /**
+     * Current room's outer badge shows 「已参与」 (without 「待参与」): this account has already joined
+     * the current bag. Stop observing immediately (no miss penalty, no hibernation), drop from queue,
+     * and suppress re-looping / re-detecting this bag until its countdown finishes drawing (or a bounded
+     * fallback window when outer countdown seconds are unknown).
+     */
+    fun onActiveRoomAlreadyParticipated(
+        roomId: Long,
+        nowElapsed: Long,
+        outerRemainingMs: Long? = null,
+    ): Boolean {
+        val remaining = outerRemainingMs?.coerceIn(15_000L, 30 * 60_000L)
+            ?: ALREADY_PARTICIPATED_DEFAULT_SUPPRESS_MS
+        val skipUntil = nowElapsed + remaining + GiftQueuePlanner.POST_DRAW_SETTLE_MS
+        participatedSkipUntilMs[roomId] = maxOf(participatedSkipUntilMs[roomId] ?: 0L, skipUntil)
+        pendingQueue.remove(roomId)
+        missRounds.remove(roomId)
+        consecutiveNavFailures.remove(roomId)
+        hibernatedRoomIds.remove(roomId)
+        if (active?.roomId == roomId) {
+            active = null
+            a11yProbeCompletedForCurrentActive = false
+            phase = if (paused) PatrolPhase.PAUSED else PatrolPhase.IDLE
+        }
+        return true
+    }
+
     fun onTogglePause(nowElapsed: Long): Boolean {
         if (!masterEnabled) return false
         if (!paused) {
@@ -320,6 +348,7 @@ class LoopPatrolEngine {
         hibernatedRoomIds.clear()
         missRounds.clear()
         consecutiveNavFailures.clear()
+        participatedSkipUntilMs.clear()
         if (requeueHibernated && previouslyHibernated.isNotEmpty()) {
             val roomMap = rooms.associateBy { it.room.id }
             for (roomId in previouslyHibernated) {
@@ -357,8 +386,10 @@ class LoopPatrolEngine {
             paused = false
             hibernatedRoomIds.clear()
             missRounds.clear()
+            participatedSkipUntilMs.clear()
             seedOldSettledEvents(rooms, nowElapsed, nowWall)
         }
+        participatedSkipUntilMs.entries.removeAll { it.value <= nowElapsed }
 
         val roomMap = rooms.associateBy { it.room.id }
 
@@ -498,7 +529,8 @@ class LoopPatrolEngine {
         ) {
             val foregroundLoopEntry = currentForegroundRoomId
                 ?.takeIf { it != manuallySkippedInPlaceRoomId && it !in hibernatedRoomIds &&
-                    (taskDoneCooldownUntilMs[it] ?: 0L) <= nowElapsed
+                    (taskDoneCooldownUntilMs[it] ?: 0L) <= nowElapsed &&
+                    (participatedSkipUntilMs[it] ?: 0L) <= nowElapsed
                 }
                 ?.let { roomMap[it] }
                 ?.takeIf { entry ->
@@ -534,7 +566,7 @@ class LoopPatrolEngine {
 
             // Full window (> 60s): cross-room jump allowed in strict FIFO order
             if (nextTier1TriggerDelayMs > CROSS_ROOM_MIN_GAP_MS) {
-                val nextEntry = popNextEligibleRoom(roomMap)
+                val nextEntry = popNextEligibleRoom(roomMap, nowElapsed)
                 if (nextEntry != null) {
                     val room = nextEntry.room
                     val round = (missRounds[room.id] ?: 0) + 1
@@ -567,7 +599,7 @@ class LoopPatrolEngine {
                 val inRoomEntry = currentForegroundRoomId
                     ?.takeIf { it != manuallySkippedInPlaceRoomId && it in pendingQueue }
                     ?.let { roomMap[it] }
-                    ?.takeIf { it.room.enabled && !it.room.linkExpired && it.room.loopPatrolEnabled }
+                    ?.takeIf { it.room.enabled && !it.room.linkExpired && it.room.loopPatrolEnabled && (participatedSkipUntilMs[it.room.id] ?: 0L) <= nowElapsed }
                 if (inRoomEntry != null) {
                     val room = inRoomEntry.room
                     pendingQueue.remove(room.id)
@@ -706,10 +738,14 @@ class LoopPatrolEngine {
                 iter.remove()
                 missRounds.remove(id)
                 hibernatedRoomIds.remove(id)
-            } else if (hasActiveFutureCountdown(entry, nowElapsed, nowWall)) {
+            } else if (hasActiveFutureCountdown(entry, nowElapsed, nowWall) ||
+                (participatedSkipUntilMs[id] ?: 0L) > nowElapsed
+            ) {
                 iter.remove()
-                missRounds.remove(id)
-                hibernatedRoomIds.remove(id)
+                if (hasActiveFutureCountdown(entry, nowElapsed, nowWall)) {
+                    missRounds.remove(id)
+                    hibernatedRoomIds.remove(id)
+                }
             }
         }
 
@@ -783,6 +819,7 @@ class LoopPatrolEngine {
             val room = entry.room
             if (!room.enabled || room.linkExpired || !room.loopPatrolEnabled) continue
             if (room.id in hibernatedRoomIds) continue
+            if ((participatedSkipUntilMs[room.id] ?: 0L) > nowElapsed) continue
             val event = entry.event ?: continue
             if (event.id in enqueuedEventIds) continue
             if (event.status == EventStatus.CANCELLED || event.status == EventStatus.NEEDS_CONFIRMATION) continue
@@ -835,13 +872,18 @@ class LoopPatrolEngine {
         return null
     }
 
-    private fun popNextEligibleRoom(roomMap: Map<Long, RoomWithEvent>): RoomWithEvent? {
-        while (pendingQueue.isNotEmpty()) {
-            val id = pendingQueue.removeFirst()
-            val entry = roomMap[id] ?: continue
-            if (entry.room.enabled && !entry.room.linkExpired && entry.room.loopPatrolEnabled) {
-                return entry
+    private fun popNextEligibleRoom(roomMap: Map<Long, RoomWithEvent>, nowElapsed: Long): RoomWithEvent? {
+        val iter = pendingQueue.iterator()
+        while (iter.hasNext()) {
+            val id = iter.next()
+            val entry = roomMap[id]
+            if (entry == null || !entry.room.enabled || entry.room.linkExpired || !entry.room.loopPatrolEnabled) {
+                iter.remove()
+                continue
             }
+            if ((participatedSkipUntilMs[id] ?: 0L) > nowElapsed) continue
+            iter.remove()
+            return entry
         }
         return null
     }
@@ -867,6 +909,7 @@ class LoopPatrolEngine {
         hibernatedRoomIds.clear()
         taskDoneCooldownUntilMs.clear()
         enqueuedEventIds.clear()
+        participatedSkipUntilMs.clear()
         active = null
         waitingForTier1Gap = false
         a11yOuterBadgeObserved = false
@@ -909,5 +952,8 @@ class LoopPatrolEngine {
 
         /** Only auto-enqueue draws settled recently (prevents historical rooms from ambushing). */
         const val RECENT_SETTLE_ENQUEUE_MAX_AGE_MS = 60_000L
+
+        /** Fallback skip window for a bag already marked 「已参与」 when outer seconds couldn't be parsed. */
+        private const val ALREADY_PARTICIPATED_DEFAULT_SUPPRESS_MS = 5 * 60_000L
     }
 }

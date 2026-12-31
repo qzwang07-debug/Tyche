@@ -760,4 +760,57 @@ class LoopPatrolEngineTest {
         assertEquals(1L, engine.activeRoomId())
         assertEquals(0, engine.missCountFor(1L))
     }
+
+    @Test
+    fun alreadyParticipatedRoomStopsWatchingWithZeroMissAndResumesAfterDrawWindow() {
+        val engine = LoopPatrolEngine()
+        val cfg = settings()
+        val roomA = makeRoom(1L, "RoomA", loop = true, drawElapsed = null)
+        engine.onTick(listOf(roomA), cfg, 100_000L, 1_000_000L, null, 1L, true)
+        assertEquals(1L, engine.activeRoomId())
+        assertEquals(PatrolPhase.WATCHING_BADGE, engine.currentPhase())
+
+        // Outer badge shows 「已参与」 -> immediately stop loop/detection with NO miss penalty
+        assertTrue(engine.onActiveRoomAlreadyParticipated(1L, nowElapsed = 102_000L, outerRemainingMs = 120_000L))
+        assertNull(engine.activeRoomId())
+        assertEquals(PatrolPhase.IDLE, engine.currentPhase())
+        assertEquals(0, engine.missCountFor(1L))
+        assertTrue(engine.hibernatedIds().isEmpty())
+        assertTrue(engine.pendingQueueIds().isEmpty())
+
+        // Still inside the participated bag's window: do NOT re-bootstrap in-place watch even if standing in room
+        val skipUntil = 102_000L + 120_000L + com.example.giftbag.scheduler.GiftQueuePlanner.POST_DRAW_SETTLE_MS
+        val duringCmds = engine.onTick(listOf(roomA), cfg, 150_000L, 1_050_000L, null, 1L, true)
+        assertTrue(duringCmds.none { it is PatrolCommand.StartInPlaceWatch || it is PatrolCommand.JumpToRoom })
+        assertNull(engine.activeRoomId())
+
+        // After the participated bag's draw window expires, fresh-bag watching becomes eligible again
+        engine.onTick(listOf(roomA), cfg, skipUntil + 1_000L, 1_225_000L, null, 1L, true)
+        assertEquals(1L, engine.activeRoomId())
+    }
+
+    @Test
+    fun alreadyParticipatedRoomSkipsSettledDrawReenqueueUntilSuppressionExpires() {
+        val engine = LoopPatrolEngine()
+        val cfg = settings()
+        val settle = com.example.giftbag.scheduler.GiftQueuePlanner.POST_DRAW_SETTLE_MS
+        val roomA = makeRoom(1L, "RoomA", loop = true, drawElapsed = 120_000L, status = EventStatus.TRIGGERED)
+
+        // Before draw settles, room isn't queued yet
+        engine.onTick(listOf(roomA), cfg, 100_000L, 1_000_000L, null, null, true)
+        assertTrue(engine.pendingQueueIds().isEmpty())
+
+        // Mark already participated before its draw settles (fallback-style remaining 60s window)
+        engine.onActiveRoomAlreadyParticipated(1L, nowElapsed = 100_000L, outerRemainingMs = 60_000L)
+        val skipUntil = 100_000L + 60_000L + settle
+
+        // At its draw+settle moment (while still suppressed): must NOT be enqueued for another round
+        engine.onTick(listOf(roomA), cfg, 121_000L + settle, 1_121_000L + settle, null, null, true)
+        assertTrue(engine.pendingQueueIds().isEmpty())
+        assertNull(engine.activeRoomId())
+
+        // Once suppression expires (still within 60s settle-recency window): eligible again for next bag
+        engine.onTick(listOf(roomA), cfg, skipUntil + 500L, 1_060_500L + settle, null, null, true)
+        assertTrue(engine.pendingQueueIds().contains(1L) || engine.activeRoomId() == 1L)
+    }
 }

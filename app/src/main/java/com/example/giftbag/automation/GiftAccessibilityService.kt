@@ -233,6 +233,39 @@ class GiftAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * Strictly READ-ONLY check for outer 「已参与」 pill (without 「待参与」 pill) in the top-left badge strip.
+     * Never clicks or interacts with any node.
+     */
+    fun isOuterGiftBagAlreadyParticipatedByNode(): Boolean {
+        if (isSuperGiftSheetOpenByNode()) return false
+        val (screenW, screenH) = screenDimensions()
+        if (screenW <= 0 || screenH <= 0) return false
+        val minY = (screenH * 0.112f).toInt()
+        val maxY = (screenH * 0.36f).toInt()
+        val rect = Rect()
+
+        fun hasMatchingPillInZone(matcher: (String) -> Boolean): Boolean {
+            return douyinRoots().any { root ->
+                findFirstNode(root) { node ->
+                    val text = node.text?.toString()?.trim().orEmpty()
+                    val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                    if (text.isEmpty() && desc.isEmpty()) return@findFirstNode false
+                    if (!matcher(text) && !matcher(desc)) return@findFirstNode false
+                    node.getBoundsInScreen(rect)
+                    !rect.isEmpty &&
+                        rect.centerY() in minY..maxY &&
+                        rect.centerX() <= screenW * 0.35f &&
+                        rect.width() <= screenW * 0.20f &&
+                        rect.height() <= screenH * 0.06f
+                } != null
+            }
+        }
+
+        if (!hasMatchingPillInZone(DouyinVisualLocator::matchesParticipatedOuterPill)) return false
+        return !hasMatchingPillInZone(DouyinVisualLocator::matchesPendingParticipationLabel)
+    }
+
+    /**
      * Strictly READ-ONLY detection of Douyin's super gift-bag completed-task state.
      * Only considers nodes INSIDE an open Super Gift sheet, ignores chat-colon messages
      * and never reports completed while 「一键发表评论」 button is still visible without strong header.

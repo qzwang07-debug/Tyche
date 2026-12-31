@@ -867,6 +867,19 @@ object LoopPatrolCoordinator {
             transitionToSheetCapture(appContext, activeRoomId)
             return true
         }
+        if (accessibility.isOuterGiftBagAlreadyParticipatedByNode()) {
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val snapshot: PatrolUiState
+            synchronized(lock) {
+                engine.onActiveRoomAlreadyParticipated(activeRoomId, nowElapsed)
+                resetCaptureTrackingLocked()
+                snapshot = engine.snapshot(nowElapsed, GiftBagRepository.getInstance(appContext).getSettings())
+            }
+            Log.i(TAG, "Outer badge already participated (node) room=$activeRoomId -> stop loop & detection")
+            _state.value = snapshot
+            FloatingTriggerService.notifyPatrolStateChanged(appContext)
+            return true
+        }
         if (accessibility.detectOuterGiftBagByNode()) {
             val nowElapsed = SystemClock.elapsedRealtime()
             val commands: List<PatrolCommand>
@@ -919,6 +932,20 @@ object LoopPatrolCoordinator {
 
         if (badgeBoxes.any { GiftAccessibilityService.matchesEndedBroadcastLabel(it.text) }) {
             handleBroadcastEnded(appContext, activeRoomId)
+            return
+        }
+
+        if (DouyinVisualLocator.isOuterBadgeAlreadyParticipatedOcr(badgeBoxes)) {
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val snapshot: PatrolUiState
+            synchronized(lock) {
+                engine.onActiveRoomAlreadyParticipated(activeRoomId, nowElapsed)
+                resetCaptureTrackingLocked()
+                snapshot = engine.snapshot(nowElapsed, GiftBagRepository.getInstance(appContext).getSettings())
+            }
+            Log.i(TAG, "Outer badge already participated (OCR) room=$activeRoomId -> stop loop & detection")
+            _state.value = snapshot
+            FloatingTriggerService.notifyPatrolStateChanged(appContext)
             return
         }
 

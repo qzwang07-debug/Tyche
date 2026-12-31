@@ -162,7 +162,9 @@ object AccessibilityQuickCaptureRunner {
             }
 
             lastShotElapsed = SystemClock.elapsedRealtime()
-            val shot = accessibility.captureScreenBlocking(shotExecutor)
+            val shot = FloatingTriggerService.withAfkTransparentCapture {
+                accessibility.captureScreenBlocking(shotExecutor)
+            }
             if (cancelled.get()) {
                 if (shot is AccessibilityShotResult.Success && !shot.bitmap.isRecycled) {
                     shot.bitmap.recycle()
@@ -752,7 +754,9 @@ object AccessibilityQuickCaptureRunner {
                     break
                 }
 
-                val shareShot = accessibility.captureScreenBlocking(shotExecutor)
+                val shareShot = FloatingTriggerService.withAfkTransparentCapture {
+                    accessibility.captureScreenBlocking(shotExecutor)
+                }
                 if (shareShot is AccessibilityShotResult.Success) {
                     val box = try {
                         val (shareBmp, shareRect) = FramePreprocessor.cropShareSheetStrip(shareShot.bitmap)
