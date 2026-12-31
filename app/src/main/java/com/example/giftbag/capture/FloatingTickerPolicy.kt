@@ -44,10 +44,12 @@ object FloatingTickerPolicy {
         isRoomListOrSubOrbOpen: Boolean,
         hasActivePatrol: Boolean = false,
         nextPatrolWakeDelayMs: Long? = null,
+        nextPreDrawWakeDelayMs: Long? = null,
     ): Long {
         val earliestEventWake = minPositive(
             nextDueTriggerDelayMs?.coerceAtLeast(MIN_EVENT_WAKE_MS),
             nextPatrolWakeDelayMs?.coerceAtLeast(MIN_EVENT_WAKE_MS),
+            nextPreDrawWakeDelayMs?.coerceAtLeast(MIN_EVENT_WAKE_MS),
         )
 
         // 1. Active OCR scanning / auto-fetching / manual link wait / quick-saved toast

@@ -334,4 +334,56 @@ class PatrolVisualDetectionTest {
         assertTrue(DouyinVisualLocator.isSuperGiftTaskCompleted(completedBoxes))
         assertFalse(DouyinVisualLocator.isSuperGiftTaskIncomplete(completedBoxes))
     }
+
+    @Test
+    fun locatesDrawResultAckButtonFromExampleModalAndProtectsWinningClaims() {
+        // Real screenshot layout: left-cropped headline from TOP_BADGE_STRIP ("未中奖，好运")
+        // + center pill ("我知道了") even when tiny low-contrast footer is missed by OCR.
+        val partialBoxes = listOf(
+            OcrTextBox("未中奖，好运", NormalizedRect(0.13f, 0.245f, 0.61f, 0.288f)),
+            OcrTextBox("我知道了", NormalizedRect(0.41f, 0.565f, 0.59f, 0.592f)),
+        )
+        assertTrue(DouyinVisualLocator.hasDrawResultDialogHeaderHint(partialBoxes))
+        assertTrue(DouyinVisualLocator.isDrawResultDialogBoxes(partialBoxes))
+        val ackRect = DouyinVisualLocator.findDrawResultDialogAckRect(partialBoxes)
+        checkNotNull(ackRect)
+        assertEquals(0.50f, ackRect.centerX, 0.02f)
+        assertEquals(0.578f, ackRect.centerY, 0.02f)
+
+        // Winner-count strip ("本轮 奥*亚 等1人抽中") + "我知道了" ALSO confirms draw-result modal
+        val winnerStripBoxes = listOf(
+            OcrTextBox("本轮 奥*亚 等1人抽中", NormalizedRect(0.32f, 0.475f, 0.68f, 0.500f)),
+            OcrTextBox("我知道了", NormalizedRect(0.41f, 0.565f, 0.59f, 0.592f)),
+        )
+        assertTrue(DouyinVisualLocator.isDrawResultDialogBoxes(winnerStripBoxes))
+        assertEquals(winnerStripBoxes[1].bounds, DouyinVisualLocator.findDrawResultDialogAckRect(winnerStripBoxes))
+
+        // Footer-only confirmation ("超级福袋助手" / "查看全部名单") still anchors directly onto the white pill
+        val footerOnlyBoxes = listOf(
+            OcrTextBox("可前往「通知消息-超级福袋助手」查看全部名单", NormalizedRect(0.22f, 0.618f, 0.78f, 0.640f)),
+        )
+        assertTrue(DouyinVisualLocator.isDrawResultDialogBoxes(footerOnlyBoxes))
+        val anchoredAck = DouyinVisualLocator.findDrawResultDialogAckRect(footerOnlyBoxes)
+        checkNotNull(anchoredAck)
+        assertTrue("Expected anchored X near 0.50, got ${anchoredAck.centerX}", anchoredAck.centerX in 0.42f..0.58f)
+        assertTrue("Expected anchored Y inside white pill, got ${anchoredAck.centerY}", anchoredAck.centerY in 0.55f..0.60f)
+
+        // Physical prize winning claim dialog ("立即领取" / "去领取") MUST NOT be auto-dismissed or clicked!
+        val winningClaimBoxes = listOf(
+            OcrTextBox("恭喜中奖", NormalizedRect(0.25f, 0.25f, 0.75f, 0.30f)),
+            OcrTextBox("立即领取", NormalizedRect(0.27f, 0.55f, 0.73f, 0.60f)),
+            OcrTextBox("可前往「通知消息-超级福袋助手」查看全部名单", NormalizedRect(0.22f, 0.62f, 0.78f, 0.645f)),
+        )
+        assertTrue(DouyinVisualLocator.isWinningClaimDialogBoxes(winningClaimBoxes))
+        assertFalse(DouyinVisualLocator.isDrawResultDialogBoxes(winningClaimBoxes))
+        assertEquals(null, DouyinVisualLocator.findDrawResultDialogAckRect(winningClaimBoxes))
+
+        // Unrelated dialog with ONLY "我知道了" (no lottery draw context) must NOT false-trigger
+        val unrelatedDialog = listOf(
+            OcrTextBox("网络连接不稳定", NormalizedRect(0.25f, 0.42f, 0.75f, 0.46f)),
+            OcrTextBox("我知道了", NormalizedRect(0.41f, 0.56f, 0.59f, 0.59f)),
+        )
+        assertFalse(DouyinVisualLocator.isDrawResultDialogBoxes(unrelatedDialog))
+        assertEquals(null, DouyinVisualLocator.findDrawResultDialogAckRect(unrelatedDialog))
+    }
 }

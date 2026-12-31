@@ -284,4 +284,46 @@ class FloatingTickerPolicyTest {
         )
         assertEquals(7_500L, delaySettleWake)
     }
+
+    @Test
+    fun afkWakesPreciselyAtPreDrawBrightenBoundary() {
+        // Already jumped 5s before draw (no scheduled alarm left), 7s until post-draw lock,
+        // but pre-draw brighten boundary is 3,040ms away -> MUST wake in 3,040ms, not 7,000ms!
+        val delayPreDrawWake = FloatingTickerPolicy.computeNextDelayMs(
+            powerSavingMode = true,
+            afkOverlayActive = true,
+            afkPeekVisible = false,
+            afkAutoLockPending = false,
+            afkRemainingUntilLockMs = 7_000L,
+            isEdgeTucked = true,
+            hasActiveCountdown = false,
+            fastestRemainingMs = null,
+            nextDueTriggerDelayMs = null,
+            hasTransientSession = false,
+            isRoomListOrSubOrbOpen = false,
+            hasActivePatrol = false,
+            nextPatrolWakeDelayMs = null,
+            nextPreDrawWakeDelayMs = 3_040L,
+        )
+        assertEquals(3_040L, delayPreDrawWake)
+
+        // Even when patrolling at 1Hz, clamps down to sub-second pre-draw wake when < 1s away
+        val delayClampedPatrol = FloatingTickerPolicy.computeNextDelayMs(
+            powerSavingMode = false,
+            afkOverlayActive = true,
+            afkPeekVisible = false,
+            afkAutoLockPending = false,
+            afkRemainingUntilLockMs = 4_400L,
+            isEdgeTucked = true,
+            hasActiveCountdown = true,
+            fastestRemainingMs = 2_400L,
+            nextDueTriggerDelayMs = null,
+            hasTransientSession = false,
+            isRoomListOrSubOrbOpen = false,
+            hasActivePatrol = true,
+            nextPatrolWakeDelayMs = null,
+            nextPreDrawWakeDelayMs = 440L,
+        )
+        assertEquals(440L, delayClampedPatrol)
+    }
 }

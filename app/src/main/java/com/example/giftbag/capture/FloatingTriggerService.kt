@@ -149,6 +149,8 @@ class FloatingTriggerService : Service() {
 
     private var roiOverlayContainer: FrameLayout? = null
     private var afkOverlayRoot: FrameLayout? = null
+    private var afkWindowManager: WindowManager? = null
+    private var afkOverlayUsesAccessibility: Boolean = false
     // True ONLY after user manually tapped 「息屏」 (and until manual unlock / manual capture / stop service).
     // While true, loop work or pending queue lifts black to bright screen; once queue is empty and no active
     // recognition/participation remains, pure-black AFK re-engages. Never auto-enabled without manual tap.
@@ -162,6 +164,7 @@ class FloatingTriggerService : Service() {
     private var afkAutoLockArmed: Boolean = false
     private var afkLatestDrawElapsedMs: Long = 0L
     private var afkLockPending: Boolean = false
+    private var afkOverlayAttachedAtElapsedMs: Long = 0L
     private var afkAutoSuppressedForLoopSession: Boolean = false
     private var afkAutoOpenLastCheckElapsedMs: Long = 0L
 
@@ -172,6 +175,7 @@ class FloatingTriggerService : Service() {
     private val afkClockFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
     private val afkFadeOutRunnable = Runnable { fadeAfkHudOut() }
     private val afkReassertRunnable = Runnable { applyAfkSystemBarHide() }
+    private val afkDeferredLockRunnable = Runnable { executeAfkLockScreen() }
     private val afkPostLockDismissRunnable = Runnable { dismissAfkOverlay(restoreOrb = true) }
 
     private var alertBannerDialog: Dialog? = null
@@ -307,7 +311,7 @@ class FloatingTriggerService : Service() {
                 currentPatrolState = patrolState
                 lastScheduledPatrolKey = patrolState.toScheduleKey()
                 syncPatrolCapsuleUi()
-                syncLoopPatrolAfkOverlay(nowElapsed)
+                syncLoopPatrolAfkOverlay(nowElapsed, nowWall)
 
                 val nextPatrolWakeDelayMs = computeNextPatrolWakeDelayMs(
                     rooms = currentRooms,
@@ -316,6 +320,22 @@ class FloatingTriggerService : Service() {
                     nowElapsed = nowElapsed,
                     nowWall = nowWall,
                 )
+                val nextPreDrawWakeDelayMs = if (manualAfkStandbyArmed) {
+                    val activeProtection = JumpProtectionStore.getActiveProtection(
+                        this@FloatingTriggerService,
+                        nowElapsed,
+                        nowWall,
+                    )
+                    AfkPatrolPausePolicy.nextImminentDrawTransitionDelayMs(
+                        rooms = currentRooms,
+                        allPaused = currentSettings.allPaused,
+                        nowElapsed = nowElapsed,
+                        nowWall = nowWall,
+                        activeProtection = activeProtection,
+                    )
+                } else {
+                    null
+                }
 
                 val fastest = sortedQueue.firstOrNull {
                     it.rowState == QueueRowState.ACTIVE_SCHEDULED || it.rowState == QueueRowState.PAUSED
@@ -348,6 +368,7 @@ class FloatingTriggerService : Service() {
                     isRoomListOrSubOrbOpen = roomListDialog != null || subOrbOverlayRoot != null,
                     hasActivePatrol = patrolState.hasActivePatrolWork || manualAfkStandbyArmed,
                     nextPatrolWakeDelayMs = nextPatrolWakeDelayMs,
+                    nextPreDrawWakeDelayMs = nextPreDrawWakeDelayMs,
                 )
             } finally {
                 inTickerRun = false
@@ -546,12 +567,16 @@ class FloatingTriggerService : Service() {
 
     /**
      * AFK pure-black is MANUAL ONLY (entered solely by tapping the orb's 「息屏」 sub-orb; never auto-entered).
-     * It is lifted (and NEVER auto re-applied) during active loop participation (anti-flicker) or while a
-     * manual capture session is running so screenshots and confirmation UI work on a bright screen.
+     * It is temporarily lifted during active loop participation, during imminent lottery draws
+     * (starting 2 seconds before draw through post-draw settlement), or permanently exited while a
+     * manual capture session is running so screenshots and draw waiting happen on a bright screen.
      * Must be called on main thread.
      */
-    @Suppress("UNUSED_PARAMETER")
-    private fun syncLoopPatrolAfkOverlay(nowElapsed: Long) {
+    private fun syncLoopPatrolAfkOverlay(
+        nowElapsed: Long,
+        nowWall: Long = System.currentTimeMillis(),
+        skipInitialPeekOnReengage: Boolean = false,
+    ) {
         // Manual capture session always wins: bright screen while collecting/scanning, and exits
         // manual 息屏 standby until the user taps 「息屏」 again.
         val manualSessionActive = currentState !is MonitorSessionState.Idle ||
@@ -559,6 +584,7 @@ class FloatingTriggerService : Service() {
             AccessibilityQuickCaptureRunner.isRunning()
         if (manualSessionActive) {
             manualAfkStandbyArmed = false
+            isAfkStandbyArmed = false
             if (afkOverlayRoot != null) {
                 dismissAfkOverlay(restoreOrb = true)
                 android.util.Log.i("TychePatrol", "Manual AFK dismissed for manual capture session")
@@ -567,22 +593,54 @@ class FloatingTriggerService : Service() {
             return
         }
 
+        if (manualAfkStandbyArmed && !currentSettings.loopPatrolEnabled) {
+            val lockEval = AfkAutoLockPolicy.evaluate(
+                wasArmed = afkAutoLockArmed,
+                previousLatestDrawElapsed = afkLatestDrawElapsedMs,
+                rooms = currentRooms,
+                nowElapsed = nowElapsed,
+                nowWall = nowWall,
+                hasActivePatrolWork = currentPatrolState.hasActivePatrolWork,
+            )
+            afkAutoLockArmed = lockEval.armed
+            if (lockEval.latestFinishElapsedMs > AfkAutoLockPolicy.POST_DRAW_LOCK_BUFFER_MS) {
+                afkLatestDrawElapsedMs = lockEval.latestFinishElapsedMs - AfkAutoLockPolicy.POST_DRAW_LOCK_BUFFER_MS
+            }
+        }
+
         val keepBrightForLoopWork = AfkPatrolPausePolicy.shouldKeepBrightForLoopWork(
             loopPatrolEnabled = currentSettings.loopPatrolEnabled,
             phase = currentPatrolState.phase,
             activeRoomId = currentPatrolState.activeRoomId,
             pendingCount = currentPatrolState.pendingCount,
         )
+        val activeProtection = JumpProtectionStore.getActiveProtection(this, nowElapsed, nowWall)
+        val keepBrightForImminentDraw = AfkPatrolPausePolicy.shouldKeepBrightForImminentDraw(
+            rooms = currentRooms,
+            allPaused = currentSettings.allPaused,
+            nowElapsed = nowElapsed,
+            nowWall = nowWall,
+            activeProtection = activeProtection,
+        )
 
-        // Pure-black screen can ONLY exist under a manual 息屏 session with no loop work / no pending queue.
-        val wantBlack = manualAfkStandbyArmed && !keepBrightForLoopWork
+        // Pure-black screen can ONLY exist under a manual 息屏 session with no loop work / pending queue
+        // and no imminent lottery draw within the pre-draw brighten window.
+        val wantBlack = manualAfkStandbyArmed && !keepBrightForLoopWork && !keepBrightForImminentDraw
         if (wantBlack) {
             if (afkOverlayRoot == null) {
                 if (!Settings.canDrawOverlays(this)) return
-                showAfkBlackScreenOverlay()
+                val lockDueNow = !currentSettings.loopPatrolEnabled && AfkAutoLockPolicy.evaluate(
+                    wasArmed = afkAutoLockArmed,
+                    previousLatestDrawElapsed = afkLatestDrawElapsedMs,
+                    rooms = currentRooms,
+                    nowElapsed = nowElapsed,
+                    nowWall = nowWall,
+                    hasActivePatrolWork = currentPatrolState.hasActivePatrolWork,
+                ).shouldLockNow
+                showAfkBlackScreenOverlay(skipInitialPeek = lockDueNow || skipInitialPeekOnReengage)
                 android.util.Log.i(
                     "TychePatrol",
-                    "Manual AFK pure-black engaged/resumed (standby armed, phase=${currentPatrolState.phase}, pending=${currentPatrolState.pendingCount})",
+                    "Manual AFK pure-black engaged/resumed (standby armed, a11yOverlay=$afkOverlayUsesAccessibility, phase=${currentPatrolState.phase}, pending=${currentPatrolState.pendingCount})",
                 )
             } else {
                 syncAfkOverlayTransparency()
@@ -596,7 +654,7 @@ class FloatingTriggerService : Service() {
             dismissAfkOverlay(restoreOrb = true, preserveManualStandby = manualAfkStandbyArmed)
             android.util.Log.i(
                 "TychePatrol",
-                "Manual AFK lifted for bright state (armed=$manualAfkStandbyArmed, phase=${currentPatrolState.phase}, pending=${currentPatrolState.pendingCount})",
+                "Manual AFK lifted for bright state (armed=$manualAfkStandbyArmed, imminentDraw=$keepBrightForImminentDraw, phase=${currentPatrolState.phase}, pending=${currentPatrolState.pendingCount})",
             )
         }
         ensureOrbVisibleWhenScreenOn()
@@ -1442,10 +1500,12 @@ class FloatingTriggerService : Service() {
         afkOrb.setOnClickListener {
             if (!wheelOpened) return@setOnClickListener
             dismissSubOrbMenu(scheduleHide = false, animate = false)
-            // Enter manual 息屏 standby: covers pure black immediately if idle/no queue, or keeps bright for
-            // ongoing queue/participation and covers black once no queue & participation is done.
+            // Enter manual 息屏 standby: covers pure black immediately if idle/no queue/no imminent draw,
+            // or keeps bright during ongoing queue/participation/pre-draw window and covers black once clear.
             manualAfkStandbyArmed = true
+            isAfkStandbyArmed = true
             syncLoopPatrolAfkOverlay(SystemClock.elapsedRealtime())
+            restartTicker()
         }
 
         captureOrb.setOnClickListener {
@@ -2314,23 +2374,88 @@ class FloatingTriggerService : Service() {
         orbView = null
     }
 
+    private fun buildAfkOverlayLayoutParams(useAccessibilityOverlay: Boolean): WindowManager.LayoutParams {
+        val type = if (useAccessibilityOverlay) {
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        } else {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        }
+        // TYPE_ACCESSIBILITY_OVERLAY renders ABOVE StatusBar, DynamicIsland, NotificationShade,
+        // and NavigationBar so the top notification/status bar becomes 100% pure black without
+        // stealing focus from Douyin. On the TYPE_APPLICATION_OVERLAY fallback (when Accessibility
+        // is disabled), keep the window focusable so WindowInsetsController.hide(statusBars/navBars)
+        // actually owns insets control and hides the top status bar.
+        val baseFlags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+            WindowManager.LayoutParams.FLAG_FULLSCREEN or
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        val flags = if (useAccessibilityOverlay) {
+            baseFlags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        } else {
+            baseFlags
+        }
+        return WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            type,
+            flags,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+            screenBrightness = 0.001f
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fitInsetsTypes = 0
+                fitInsetsSides = 0
+                isFitInsetsIgnoringVisibility = true
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        }
+    }
+
+    private fun handleAccessibilityServiceChanged() {
+        val currentRoot = afkOverlayRoot ?: return
+        val a11yAvailable = GiftAccessibilityService.instance != null
+        val shouldReattach = (afkOverlayUsesAccessibility && !a11yAvailable) ||
+            (!afkOverlayUsesAccessibility && a11yAvailable)
+        if (!shouldReattach) return
+        val keepStandby = manualAfkStandbyArmed
+        android.util.Log.i(
+            "TychePatrol",
+            "Re-attaching AFK overlay after a11y state change (wasA11y=$afkOverlayUsesAccessibility, nowA11y=$a11yAvailable, standby=$keepStandby)",
+        )
+        if (afkOverlayRoot === currentRoot) {
+            dismissAfkOverlay(restoreOrb = !keepStandby, preserveManualStandby = keepStandby)
+        }
+        if (keepStandby) {
+            syncLoopPatrolAfkOverlay(
+                nowElapsed = SystemClock.elapsedRealtime(),
+                skipInitialPeekOnReengage = true,
+            )
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
-    private fun showAfkBlackScreenOverlay() {
-        if (afkOverlayRoot != null || !Settings.canDrawOverlays(this)) return
+    private fun showAfkBlackScreenOverlay(skipInitialPeek: Boolean = false) {
+        val a11yService = GiftAccessibilityService.instance
+        if (afkOverlayRoot != null || (!Settings.canDrawOverlays(this) && a11yService == null)) return
         dismissSubOrbMenu(scheduleHide = false, animate = false)
         dismissRoomListGlassOverlay(scheduleHide = false)
         dismissPatrolCapsule()
         dismissAlertBanner(DismissMode.IMMEDIATE, showNext = false)
         cancelAutoHide()
 
-        val wm = windowManager ?: return
+        val fallbackWm = windowManager
+        val a11yWm = a11yService?.getSystemService(WindowManager::class.java)
+        if (a11yWm == null && fallbackWm == null) return
         setOrbVisible(false)
 
         val nowElapsed = SystemClock.elapsedRealtime()
         val nowWall = System.currentTimeMillis()
         val initEval = AfkAutoLockPolicy.evaluate(
-            wasArmed = false,
-            previousLatestDrawElapsed = 0L,
+            wasArmed = afkAutoLockArmed,
+            previousLatestDrawElapsed = afkLatestDrawElapsedMs,
             rooms = currentRooms,
             nowElapsed = nowElapsed,
             nowWall = nowWall,
@@ -2340,183 +2465,229 @@ class FloatingTriggerService : Service() {
         afkLatestDrawElapsedMs = if (initEval.latestFinishElapsedMs > AfkAutoLockPolicy.POST_DRAW_LOCK_BUFFER_MS) {
             initEval.latestFinishElapsedMs - AfkAutoLockPolicy.POST_DRAW_LOCK_BUFFER_MS
         } else {
-            0L
+            afkLatestDrawElapsedMs
         }
         afkPeekVisible = false
         afkPeekIndex = 0
 
-        val clockTv = TextView(this).apply {
-            setTextColor(Color.parseColor("#88FFFFFF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 42f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
-            gravity = Gravity.CENTER
-        }
-        val statusTv = TextView(this).apply {
-            setTextColor(Color.parseColor("#75CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            gravity = Gravity.CENTER
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(24), dp(8), dp(24), 0)
-        }
-        val subStatusTv = TextView(this).apply {
-            setTextColor(Color.parseColor("#5594A3B8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            gravity = Gravity.CENTER
-            setPadding(dp(24), dp(4), dp(24), 0)
-        }
-        val hudContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            alpha = 0f
-            addView(clockTv)
-            addView(statusTv)
-            addView(subStatusTv)
-        }
-
-        val unlockHintTv = TextView(this).apply {
-            text = "▲  向上滑动解锁"
-            setTextColor(Color.parseColor("#66E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            gravity = Gravity.CENTER
-            alpha = 0f
-        }
-
-        val root = object : FrameLayout(this) {
-            override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-                // Swallow Back/Menu keys while in AFK mode so stray presses never hit Douyin underneath
-                return if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK) true else super.dispatchKeyEvent(event)
-            }
-
-            override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-                super.onWindowFocusChanged(hasWindowFocus)
-                if (hasWindowFocus && afkOverlayRoot === this) {
-                    applyAfkSystemBarHide()
-                }
-            }
-        }.apply {
-            setBackgroundColor(Color.BLACK)
-            keepScreenOn = true
-            isFocusableInTouchMode = true
-        }
-        root.addView(
-            hudContainer,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER,
-            ),
-        )
-        root.addView(
-            unlockHintTv,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-            ).apply {
-                bottomMargin = dp(64)
-            },
+        data class AfkViewBundle(
+            val root: FrameLayout,
+            val hudContainer: LinearLayout,
+            val clockTv: TextView,
+            val statusTv: TextView,
+            val subStatusTv: TextView,
+            val unlockHintTv: TextView,
         )
 
-        val unlockThresholdPx = dp(96).toFloat()
-        val tapSlopPx = dp(18).toFloat()
-        var downX = 0f
-        var downY = 0f
-        var draggingUp = false
+        fun buildAfkViews(viewContext: Context): AfkViewBundle {
+            val clockTv = TextView(viewContext).apply {
+                setTextColor(Color.parseColor("#88FFFFFF"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 42f)
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
+                gravity = Gravity.CENTER
+            }
+            val statusTv = TextView(viewContext).apply {
+                setTextColor(Color.parseColor("#75CBD5E1"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(24), dp(8), dp(24), 0)
+            }
+            val subStatusTv = TextView(viewContext).apply {
+                setTextColor(Color.parseColor("#5594A3B8"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                gravity = Gravity.CENTER
+                setPadding(dp(24), dp(4), dp(24), 0)
+            }
+            val hudContainer = LinearLayout(viewContext).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                alpha = 0f
+                addView(clockTv)
+                addView(statusTv)
+                addView(subStatusTv)
+            }
 
-        root.setOnTouchListener { view, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = event.rawX
-                    downY = event.rawY
-                    draggingUp = false
-                    true
+            val unlockHintTv = TextView(viewContext).apply {
+                text = "▲  向上滑动解锁"
+                setTextColor(Color.parseColor("#66E2E8F0"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                gravity = Gravity.CENTER
+                alpha = 0f
+            }
+
+            val root = object : FrameLayout(viewContext) {
+                override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+                    // Swallow Back/Menu keys while in AFK mode so stray presses never hit Douyin underneath
+                    return if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK) true else super.dispatchKeyEvent(event)
                 }
-                MotionEvent.ACTION_MOVE -> {
-                    val dy = downY - event.rawY
-                    val dx = abs(event.rawX - downX)
-                    if (!draggingUp && dy > tapSlopPx && dy > dx * 1.15f) {
-                        draggingUp = true
-                        handler.removeCallbacks(afkFadeOutRunnable)
-                        afkPeekVisible = true
-                        syncAfkOverlayTransparency()
-                        updateAfkHudContent(SystemClock.elapsedRealtime(), System.currentTimeMillis())
-                        hudContainer.animate().cancel()
-                        unlockHintTv.animate().cancel()
-                        hudContainer.alpha = 0.52f
-                        unlockHintTv.alpha = 0.72f
+
+                override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                    super.onWindowFocusChanged(hasWindowFocus)
+                    if (hasWindowFocus && afkOverlayRoot === this) {
+                        applyAfkSystemBarHide()
                     }
-                    if (draggingUp) {
-                        val lift = (dy * 0.28f).coerceIn(0f, dp(48).toFloat())
-                        unlockHintTv.translationY = -lift
-                        val ready = dy >= unlockThresholdPx
-                        unlockHintTv.text = if (ready) "▲  松开解锁" else "▲  向上滑动解锁"
-                        unlockHintTv.alpha = if (ready) 0.95f else 0.65f
-                    }
-                    true
                 }
-                MotionEvent.ACTION_UP -> {
-                    val dy = downY - event.rawY
-                    val dx = abs(event.rawX - downX)
-                    if (draggingUp && dy >= unlockThresholdPx && dy > dx * 1.15f) {
-                        view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                        // Manual unlock: exit manual 息屏 standby entirely so it never re-covers without another manual tap.
-                        afkAutoSuppressedForLoopSession = true
-                        manualAfkStandbyArmed = false
-                        dismissAfkOverlay(restoreOrb = true)
-                    } else if (!draggingUp && abs(dy) <= tapSlopPx && dx <= tapSlopPx) {
-                        peekAfkHud(durationMs = AFK_PEEK_DURATION_MS)
-                    } else {
-                        unlockHintTv.animate().translationY(0f).setDuration(140L).start()
+            }.apply {
+                setBackgroundColor(Color.BLACK)
+                fitsSystemWindows = false
+                keepScreenOn = true
+                isFocusableInTouchMode = true
+            }
+            root.addView(
+                hudContainer,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER,
+                ),
+            )
+            root.addView(
+                unlockHintTv,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+                ).apply {
+                    bottomMargin = dp(64)
+                },
+            )
+
+            val unlockThresholdPx = dp(96).toFloat()
+            val tapSlopPx = dp(18).toFloat()
+            var downX = 0f
+            var downY = 0f
+            var draggingUp = false
+
+            root.setOnTouchListener { view, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = event.rawX
+                        downY = event.rawY
+                        draggingUp = false
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dy = downY - event.rawY
+                        val dx = abs(event.rawX - downX)
+                        if (!draggingUp && dy > tapSlopPx && dy > dx * 1.15f) {
+                            draggingUp = true
+                            handler.removeCallbacks(afkFadeOutRunnable)
+                            afkPeekVisible = true
+                            syncAfkOverlayTransparency()
+                            updateAfkHudContent(SystemClock.elapsedRealtime(), System.currentTimeMillis())
+                            hudContainer.animate().cancel()
+                            unlockHintTv.animate().cancel()
+                            hudContainer.alpha = 0.52f
+                            unlockHintTv.alpha = 0.72f
+                        }
+                        if (draggingUp) {
+                            val lift = (dy * 0.28f).coerceIn(0f, dp(48).toFloat())
+                            unlockHintTv.translationY = -lift
+                            val ready = dy >= unlockThresholdPx
+                            unlockHintTv.text = if (ready) "▲  松开解锁" else "▲  向上滑动解锁"
+                            unlockHintTv.alpha = if (ready) 0.95f else 0.65f
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        val dy = downY - event.rawY
+                        val dx = abs(event.rawX - downX)
+                        if (draggingUp && dy >= unlockThresholdPx && dy > dx * 1.15f) {
+                            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                            // Manual unlock: exit manual 息屏 standby entirely so it never re-covers without another manual tap.
+                            afkAutoSuppressedForLoopSession = true
+                            manualAfkStandbyArmed = false
+                            isAfkStandbyArmed = false
+                            dismissAfkOverlay(restoreOrb = true)
+                        } else if (!draggingUp && abs(dy) <= tapSlopPx && dx <= tapSlopPx) {
+                            peekAfkHud(durationMs = AFK_PEEK_DURATION_MS)
+                        } else {
+                            unlockHintTv.animate().translationY(0f).setDuration(140L).start()
+                            unlockHintTv.text = "▲  向上滑动解锁"
+                            scheduleAfkHudFadeOut(AFK_PEEK_DURATION_MS)
+                        }
+                        draggingUp = false
+                        true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        draggingUp = false
+                        unlockHintTv.translationY = 0f
                         unlockHintTv.text = "▲  向上滑动解锁"
-                        scheduleAfkHudFadeOut(AFK_PEEK_DURATION_MS)
+                        scheduleAfkHudFadeOut(1200L)
+                        true
                     }
-                    draggingUp = false
-                    true
+                    else -> true
                 }
-                MotionEvent.ACTION_CANCEL -> {
-                    draggingUp = false
-                    unlockHintTv.translationY = 0f
-                    unlockHintTv.text = "▲  向上滑动解锁"
-                    scheduleAfkHudFadeOut(1200L)
-                    true
-                }
-                else -> true
             }
+            return AfkViewBundle(root, hudContainer, clockTv, statusTv, subStatusTv, unlockHintTv)
         }
 
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                WindowManager.LayoutParams.FLAG_FULLSCREEN or
-                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
-            PixelFormat.TRANSLUCENT,
-        ).apply {
-            screenBrightness = 0.001f
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                fitInsetsTypes = 0
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        var attachedBundle: AfkViewBundle? = null
+        var attachedWm: WindowManager? = null
+        var attachedParams: WindowManager.LayoutParams? = null
+        var usedA11yOverlay = false
+        if (a11yService != null && a11yWm != null) {
+            val a11yBundle = buildAfkViews(a11yService)
+            val a11yParams = buildAfkOverlayLayoutParams(useAccessibilityOverlay = true)
+            val added = runCatching {
+                a11yWm.addView(a11yBundle.root, a11yParams)
+                true
+            }.onFailure { err ->
+                android.util.Log.w(
+                    "TychePatrol",
+                    "TYPE_ACCESSIBILITY_OVERLAY addView failed, falling back to APPLICATION_OVERLAY",
+                    err,
+                )
+            }.getOrDefault(false)
+            if (added) {
+                attachedBundle = a11yBundle
+                attachedWm = a11yWm
+                attachedParams = a11yParams
+                usedA11yOverlay = true
             }
         }
+        if (attachedBundle == null && fallbackWm != null && Settings.canDrawOverlays(this)) {
+            val fallbackBundle = buildAfkViews(this)
+            val fallbackParams = buildAfkOverlayLayoutParams(useAccessibilityOverlay = false)
+            val added = runCatching {
+                fallbackWm.addView(fallbackBundle.root, fallbackParams)
+                true
+            }.onFailure { err ->
+                android.util.Log.w("TychePatrol", "TYPE_APPLICATION_OVERLAY AFK addView failed", err)
+            }.getOrDefault(false)
+            if (added) {
+                attachedBundle = fallbackBundle
+                attachedWm = fallbackWm
+                attachedParams = fallbackParams
+                usedA11yOverlay = false
+            }
+        }
+        val bundle = attachedBundle
+        if (bundle == null || attachedWm == null || attachedParams == null) {
+            if (currentSettings.floatingTriggerEnabled) setOrbVisible(true)
+            return
+        }
 
-        root.keepScreenOn = true
-        afkOverlayRoot = root
-        afkOverlayParams = params
+        bundle.root.keepScreenOn = true
+        afkWindowManager = attachedWm
+        afkOverlayUsesAccessibility = usedA11yOverlay
+        afkOverlayRoot = bundle.root
+        afkOverlayParams = attachedParams
         afkLockPending = false
-        afkHudContainer = hudContainer
-        afkClockTv = clockTv
-        afkStatusTv = statusTv
-        afkSubStatusTv = subStatusTv
-        afkUnlockHintTv = unlockHintTv
+        afkOverlayAttachedAtElapsedMs = nowElapsed
+        afkHudContainer = bundle.hudContainer
+        afkClockTv = bundle.clockTv
+        afkStatusTv = bundle.statusTv
+        afkSubStatusTv = bundle.subStatusTv
+        afkUnlockHintTv = bundle.unlockHintTv
         isAfkActive = true
 
-        runCatching { wm.addView(root, params) }
-        root.post { applyAfkSystemBarHide() }
-        peekAfkHud(durationMs = AFK_INITIAL_HINT_DURATION_MS)
+        bundle.root.post { applyAfkSystemBarHide() }
+        if (!skipInitialPeek) {
+            peekAfkHud(durationMs = AFK_INITIAL_HINT_DURATION_MS)
+        }
         restartTicker()
     }
 
@@ -2529,7 +2700,7 @@ class FloatingTriggerService : Service() {
                 root.keepScreenOn = true
                 params.flags = params.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
             }
-            runCatching { windowManager?.updateViewLayout(root, params) }
+            runCatching { (afkWindowManager ?: windowManager)?.updateViewLayout(root, params) }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             runCatching {
@@ -2645,9 +2816,28 @@ class FloatingTriggerService : Service() {
             afkStatusTv?.text = "防烧屏纯黑挂机中 · 轻点预览"
         }
         afkSubStatusTv?.text = when {
-            patrol.hasActivePatrolWork -> "黑屏自动参与新福袋 · 循环开启期间保持黑屏运行"
-            afkAutoLockArmed -> "支持黑屏自动跳转 · 全部结束后 2 秒自动锁屏"
-            else -> "支持黑屏静默运行 · 3 秒后回归纯黑"
+            patrol.hasActivePatrolWork -> "开奖前 2 秒自动亮屏等待 · 循环开启期间按需切黑"
+            afkAutoLockArmed -> "开奖前 2 秒自动亮屏等待 · 全部结束后 2 秒自动锁屏"
+            else -> "支持黑屏静默运行 · 开奖前 2 秒自动亮屏"
+        }
+    }
+
+    private fun executeAfkLockScreen() {
+        if (afkOverlayRoot == null || !afkLockPending) return
+        // Lock screen FIRST while pure-black overlay is still covering Douyin -> ZERO bright flash!
+        val locked = GiftAccessibilityService.instance?.lockScreenNow() == true
+        if (locked) {
+            handler.removeCallbacks(afkPostLockDismissRunnable)
+            handler.postDelayed(afkPostLockDismissRunnable, 450L)
+        } else {
+            // Fallback without Accessibility: release KEEP_SCREEN_ON while staying black until system sleep
+            val root = afkOverlayRoot
+            val params = afkOverlayParams
+            if (root != null && params != null) {
+                root.keepScreenOn = false
+                params.flags = params.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
+                runCatching { (afkWindowManager ?: windowManager)?.updateViewLayout(root, params) }
+            }
         }
     }
 
@@ -2677,20 +2867,13 @@ class FloatingTriggerService : Service() {
             isAfkTransparentForPatrol = false
             afkOverlayRoot?.setBackgroundColor(Color.BLACK)
             fadeAfkHudOut()
-            // Lock screen FIRST while pure-black overlay is still covering Douyin -> ZERO bright flash!
-            val locked = GiftAccessibilityService.instance?.lockScreenNow() == true
-            if (locked) {
-                handler.removeCallbacks(afkPostLockDismissRunnable)
-                handler.postDelayed(afkPostLockDismissRunnable, 450L)
+            handler.removeCallbacks(afkDeferredLockRunnable)
+            val attachedAgeMs = (nowElapsed - afkOverlayAttachedAtElapsedMs).coerceAtLeast(0L)
+            if (attachedAgeMs < 150L) {
+                // Allow SurfaceFlinger to composite the freshly attached pure-black frame before locking
+                handler.postDelayed(afkDeferredLockRunnable, 150L - attachedAgeMs)
             } else {
-                // Fallback without Accessibility: release KEEP_SCREEN_ON while staying black until system sleep
-                val root = afkOverlayRoot
-                val params = afkOverlayParams
-                if (root != null && params != null) {
-                    root.keepScreenOn = false
-                    params.flags = params.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
-                    runCatching { windowManager?.updateViewLayout(root, params) }
-                }
+                executeAfkLockScreen()
             }
             return null
         }
@@ -2717,7 +2900,7 @@ class FloatingTriggerService : Service() {
         root.setBackgroundColor(if (wantTransparent) Color.TRANSPARENT else Color.BLACK)
         afkOverlayParams?.let { params ->
             params.screenBrightness = 0.001f
-            runCatching { windowManager?.updateViewLayout(root, params) }
+            runCatching { (afkWindowManager ?: windowManager)?.updateViewLayout(root, params) }
         }
     }
 
@@ -2734,7 +2917,7 @@ class FloatingTriggerService : Service() {
 
     /** Main-thread only: applies desired AFK background from live state, keeping brightness at 0.001f. */
     private fun applyAfkOverlayDesiredPresentationOnMain(root: FrameLayout, params: WindowManager.LayoutParams) {
-        val wm = windowManager ?: return
+        val wm = afkWindowManager ?: windowManager ?: return
         val wantTransparent = !afkLockPending && !afkPeekVisible && currentPatrolState.needsAfkTransparentWatch
         root.setBackgroundColor(if (wantTransparent) Color.TRANSPARENT else Color.BLACK)
         isAfkTransparentForPatrol = wantTransparent
@@ -2748,7 +2931,7 @@ class FloatingTriggerService : Service() {
     ): Boolean {
         val root = session.root
         val params = session.params
-        val wm = windowManager
+        val wm = afkWindowManager ?: windowManager
         if (session.cancelled.get() || !isAfkActive || afkLockPending || wm == null ||
             afkOverlayRoot !== root || afkOverlayParams !== params
         ) {
@@ -2870,23 +3053,28 @@ class FloatingTriggerService : Service() {
     private fun dismissAfkOverlay(restoreOrb: Boolean, preserveManualStandby: Boolean = false) {
         if (!preserveManualStandby) {
             manualAfkStandbyArmed = false
+            isAfkStandbyArmed = false
+            afkAutoLockArmed = false
+            afkLatestDrawElapsedMs = 0L
         }
         handler.removeCallbacks(afkFadeOutRunnable)
         handler.removeCallbacks(afkReassertRunnable)
+        handler.removeCallbacks(afkDeferredLockRunnable)
         handler.removeCallbacks(afkPostLockDismissRunnable)
         afkPeekVisible = false
-        afkAutoLockArmed = false
-        afkLatestDrawElapsedMs = 0L
         afkLockPending = false
+        afkOverlayAttachedAtElapsedMs = 0L
         afkPatrolWindowOverrideActive = false
         isAfkActive = false
         isAfkTransparentForPatrol = false
         afkHudContainer?.animate()?.cancel()
         afkUnlockHintTv?.animate()?.cancel()
         afkOverlayRoot?.let { view ->
-            runCatching { windowManager?.removeView(view) }
+            runCatching { (afkWindowManager ?: windowManager)?.removeView(view) }
         }
         afkOverlayRoot = null
+        afkWindowManager = null
+        afkOverlayUsesAccessibility = false
         afkOverlayParams = null
         afkHudContainer = null
         afkClockTv = null
@@ -2917,6 +3105,9 @@ class FloatingTriggerService : Service() {
         var earliest: Long? = null
         if (patrolState.phase == PatrolPhase.ADVANCING_DELAY) {
             earliest = FloatingTickerPolicy.MIN_EVENT_WAKE_MS
+        }
+        if (LoopPatrolCoordinator.hasPendingPostDrawDialogSweep(rooms, settings, nowElapsed, nowWall)) {
+            earliest = if (earliest == null) 1_000L else minOf(earliest, 1_000L)
         }
         for (entry in rooms) {
             val room = entry.room
@@ -4672,6 +4863,10 @@ class FloatingTriggerService : Service() {
             private set
 
         @Volatile
+        var isAfkStandbyArmed: Boolean = false
+            private set
+
+        @Volatile
         var isAfkTransparentForPatrol: Boolean = false
             private set
 
@@ -4765,6 +4960,12 @@ class FloatingTriggerService : Service() {
                 action = ACTION_PATROL_STATE_CHANGED
             }
             runCatching { appContext.startService(intent) }
+        }
+
+        fun notifyAccessibilityServiceChanged() {
+            activeInstance?.let { svc ->
+                svc.handler.post { svc.handleAccessibilityServiceChanged() }
+            }
         }
 
         /** Briefly lets gesture taps pass through the AFK overlay to Douyin, then restores touch blocking. */

@@ -23,6 +23,7 @@ import com.example.giftbag.data.EventStatus
 import com.example.giftbag.data.GiftBagRepository
 import com.example.giftbag.launcher.DouyinLauncher
 import com.example.giftbag.launcher.LaunchResult
+import com.example.giftbag.patrol.AfkPatrolPausePolicy
 import com.example.giftbag.patrol.LoopPatrolCoordinator
 
 class GiftAlarmReceiver : BroadcastReceiver() {
@@ -134,7 +135,7 @@ class GiftAlarmReceiver : BroadcastReceiver() {
                                 checkBroadcastEnded = true,
                                 fromAutoAlarm = true,
                             )
-                            if (inAfkBlackScreen) {
+                            if (inAfkBlackScreen && item.remainingToTriggerMillis > AfkPatrolPausePolicy.PRE_DRAW_BRIGHT_LEAD_MS) {
                                 FloatingTriggerService.reassertAfkBlackScreen(appContext)
                             }
                             Log.i(TAG, "Auto-jump room=${item.room.name} result=$launchResult source=$source afk=$inAfkBlackScreen")
@@ -247,7 +248,11 @@ class GiftAlarmReceiver : BroadcastReceiver() {
             }
 
             GiftScheduler.scheduleNext(appContext)
-            if (settings.loopPatrolEnabled && Settings.canDrawOverlays(appContext)) {
+            if ((settings.loopPatrolEnabled ||
+                    FloatingTriggerService.isAfkActive ||
+                    FloatingTriggerService.isAfkStandbyArmed) &&
+                Settings.canDrawOverlays(appContext)
+            ) {
                 FloatingTriggerService.notifyPatrolStateChanged(appContext)
             }
             true

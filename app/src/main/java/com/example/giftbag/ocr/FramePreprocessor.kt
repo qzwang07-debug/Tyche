@@ -17,6 +17,7 @@ object FramePreprocessor {
     val TOP_HEADER_STRIP = NormalizedRect(0.105f, 0.056f, 0.475f, 0.110f)
     val SUPER_GIFT_SHEET_STRIP = NormalizedRect(0f, 0.48f, 1f, 0.74f)
     val SUPER_GIFT_FULL_SHEET_STRIP = NormalizedRect(0f, 0.48f, 1f, 0.96f)
+    val DRAW_RESULT_DIALOG_STRIP = NormalizedRect(0.08f, 0.20f, 0.92f, 0.76f)
     val SUPER_GIFT_COUNTDOWN_ROW_STRIP = NormalizedRect(0.40f, 0.54f, 0.98f, 0.655f)
     val SHARE_SHEET_STRIP = NormalizedRect(0f, 0.52f, 1f, 0.98f)
     private const val MAX_OCR_WIDTH = 720
@@ -53,6 +54,10 @@ object FramePreprocessor {
 
     fun cropSuperGiftFullSheetStrip(frame: Bitmap): Pair<Bitmap, NormalizedRect> {
         return cropAndEnhance(frame, SUPER_GIFT_FULL_SHEET_STRIP, marginRatio = 0f, targetMinHeight = 420, upscaleFactor = 1.0f)
+    }
+
+    fun cropDrawResultDialogStrip(frame: Bitmap): Pair<Bitmap, NormalizedRect> {
+        return cropAndEnhance(frame, DRAW_RESULT_DIALOG_STRIP, marginRatio = 0f, targetMinHeight = 420, upscaleFactor = 1.0f, contrast = 1.12f)
     }
 
     /**

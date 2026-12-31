@@ -54,6 +54,7 @@ class GiftAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        FloatingTriggerService.notifyAccessibilityServiceChanged()
         if (DouyinLauncher.activeEndedCheckUrl() != null) {
             scheduleEndedStreamCheck()
         }
@@ -327,13 +328,19 @@ class GiftAccessibilityService : AccessibilityService() {
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         mainHandler.post { cancelScheduledEndedChecksLocked() }
-        if (instance === this) instance = null
+        if (instance === this) {
+            instance = null
+            FloatingTriggerService.notifyAccessibilityServiceChanged()
+        }
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         cancelScheduledEndedChecksLocked()
-        if (instance === this) instance = null
+        if (instance === this) {
+            instance = null
+            FloatingTriggerService.notifyAccessibilityServiceChanged()
+        }
         super.onDestroy()
     }
 
@@ -420,47 +427,105 @@ class GiftAccessibilityService : AccessibilityService() {
         return best
     }
 
-    /** Detects Douyin's post-draw result modal (未中奖/祝你一句祝福/超级福袋助手) via Accessibility nodes. */
+    /** Detects Douyin's post-draw result modal (未中奖/祝你一句祝福/超级福袋助手/等N人抽中) via Accessibility nodes. */
     fun isDrawResultDialogOpenByNode(): Boolean {
         if (!isDouyinInForeground()) return false
-        return douyinRoots().any { root ->
-            findFirstNode(root) { node ->
-                DouyinVisualLocator.isDrawResultDialogText(node.text?.toString()) ||
-                    DouyinVisualLocator.isDrawResultDialogText(node.contentDescription?.toString())
-            } != null
+        val (screenW, screenH) = screenDimensions()
+        if (screenW <= 0 || screenH <= 0) return false
+        val rect = Rect()
+        var hasStrongDrawResult = false
+        var hasNotWon = false
+        var hasAck = false
+        var hasWinningClaimCta = false
+
+        for (root in douyinRoots()) {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            var visited = 0
+            while (queue.isNotEmpty() && visited < 1000) {
+                val node = queue.removeFirst()
+                visited += 1
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                if (text.isNotEmpty() || desc.isNotEmpty()) {
+                    node.getBoundsInScreen(rect)
+                    val candidates = if (text.isNotEmpty() && desc.isNotEmpty()) listOf(text, desc) else listOf(text.ifEmpty { desc })
+                    for (raw in candidates) {
+                        if (!rect.isEmpty &&
+                            rect.centerY() in (screenH * 0.44f).toInt()..(screenH * 0.82f).toInt() &&
+                            DouyinVisualLocator.isWinningClaimDialogText(raw)
+                        ) {
+                            hasWinningClaimCta = true
+                        }
+                        if (DouyinVisualLocator.isDrawResultDialogText(raw)) {
+                            hasStrongDrawResult = true
+                        }
+                        val compact = raw.replace("\uFEFF", "").replace(Regex("""\s+"""), "").trim()
+                        if (!rect.isEmpty && !compact.contains(':') && !compact.contains('：')) {
+                            if (compact.length in 2..24 &&
+                                compact.contains("未中奖") &&
+                                rect.centerY() in (screenH * 0.15f).toInt()..(screenH * 0.58f).toInt()
+                            ) {
+                                hasNotWon = true
+                            }
+                            if (DouyinVisualLocator.matchesDrawResultAckButtonLabel(compact) &&
+                                rect.centerX() in (screenW * 0.15f).toInt()..(screenW * 0.85f).toInt() &&
+                                rect.centerY() in (screenH * 0.42f).toInt()..(screenH * 0.82f).toInt()
+                            ) {
+                                hasAck = true
+                            }
+                        }
+                    }
+                }
+                for (i in 0 until node.childCount) {
+                    val child = node.getChild(i) ?: continue
+                    queue.add(child)
+                }
+            }
         }
+        return !hasWinningClaimCta && (hasStrongDrawResult || (hasNotWon && hasAck))
     }
 
     /**
      * Closes ONLY a confirmed draw-result modal by clicking its 「我知道了」 / 「开心收下」 button node
-     * (ACTION_CLICK on node or its clickable parent, NEVER BACK, NEVER blind coordinates).
+     * (or bottom-center close × node if the ack button text is not exposed). Uses ACTION_CLICK first
+     * and falls back to a verified-bounds gesture tap when Lynx/custom views ignore ACTION_CLICK.
+     * NEVER sends BACK, NEVER taps blind coordinates.
      */
-    fun tapDrawResultDialogAckByNode(): Boolean {
+    fun tapDrawResultDialogAckByNode(preferGesture: Boolean = false): Boolean {
         if (!isDrawResultDialogOpenByNode()) return false
         val (screenW, screenH) = screenDimensions()
         if (screenW <= 0 || screenH <= 0) return false
+        val minAckW = (screenW * 0.06f).toInt().coerceAtLeast(24)
+        val maxAckW = (screenW * 0.90f).toInt()
+        val maxAckH = (screenH * 0.18f).toInt()
         val rect = Rect()
+
         for (root in douyinRoots()) {
             val ackNode = findFirstNode(root) { node ->
-                val label = "${node.text?.toString().orEmpty()} ${node.contentDescription?.toString().orEmpty()}"
-                    .replace(Regex("""\s+"""), "")
-                val isAckLabel = label == "我知道了" || label == "开心收下" || label == "开心收下我知道了" ||
-                    (label.contains("我知道了") && label.length <= 10)
-                if (!isAckLabel || !node.refresh()) return@findFirstNode false
+                val text = node.text?.toString().orEmpty()
+                val desc = node.contentDescription?.toString().orEmpty()
+                val matched = DouyinVisualLocator.matchesDrawResultAckButtonLabel(text) ||
+                    DouyinVisualLocator.matchesDrawResultAckButtonLabel(desc) ||
+                    DouyinVisualLocator.matchesDrawResultAckButtonLabel("$text $desc")
+                if (!matched || !node.refresh()) return@findFirstNode false
                 node.getBoundsInScreen(rect)
-                rect.width() in (screenW * 0.2f).toInt()..(screenW * 0.88f).toInt() &&
-                    rect.height() in 1..(screenH * 0.16f).toInt() &&
-                    rect.centerX() in (screenW * 0.15f).toInt()..(screenW * 0.85f).toInt()
+                !rect.isEmpty &&
+                    rect.width() in minAckW..maxAckW &&
+                    rect.height() in 1..maxAckH &&
+                    rect.centerX() in (screenW * 0.15f).toInt()..(screenW * 0.85f).toInt() &&
+                    rect.centerY() in (screenH * 0.42f).toInt()..(screenH * 0.82f).toInt()
             } ?: continue
 
+            val ackRect = Rect().also { ackNode.getBoundsInScreen(it) }
             var target: AccessibilityNodeInfo? = if (ackNode.isClickable) ackNode else null
             if (target == null) {
                 var cur = ackNode.parent
                 var depth = 0
-                while (cur != null && depth < 3 && target == null) {
+                while (cur != null && depth < 5 && target == null) {
                     if (cur.isClickable && cur.refresh()) {
                         val pRect = Rect().also { cur.getBoundsInScreen(it) }
-                        if (pRect.width() <= screenW * 0.9f && pRect.height() <= screenH * 0.2f) {
+                        if (!pRect.isEmpty && pRect.width() <= screenW * 0.92f && pRect.height() <= screenH * 0.22f) {
                             target = cur
                         }
                     }
@@ -468,13 +533,56 @@ class GiftAccessibilityService : AccessibilityService() {
                     depth += 1
                 }
             }
-            if (target != null && target.refresh() &&
+            if (!preferGesture && target != null && target.refresh() &&
                 target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             ) {
                 return true
             }
+            val tapBounds = target?.let { t ->
+                Rect().also { t.getBoundsInScreen(it) }.takeIf { !it.isEmpty }
+            } ?: ackRect
+            if (!tapBounds.isEmpty) {
+                return FloatingTriggerService.withAfkTouchPassThrough {
+                    tapScreenPoint(tapBounds.exactCenterX(), tapBounds.exactCenterY())
+                }
+            }
+        }
+
+        // Secondary node fallback: bottom-center circular close (×) button directly under the result card
+        for (root in douyinRoots()) {
+            val closeNode = findFirstNode(root) { node ->
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val isClose = desc == "关闭" || desc.startsWith("关闭") || text == "关闭" ||
+                    desc.equals("close", ignoreCase = true)
+                if (!isClose || !node.refresh()) return@findFirstNode false
+                node.getBoundsInScreen(rect)
+                !rect.isEmpty &&
+                    rect.centerX() in (screenW * 0.36f).toInt()..(screenW * 0.64f).toInt() &&
+                    rect.centerY() in (screenH * 0.62f).toInt()..(screenH * 0.86f).toInt() &&
+                    rect.width() in 1..(screenW * 0.22f).toInt() &&
+                    rect.height() in 1..(screenH * 0.12f).toInt()
+            } ?: continue
+            val closeRect = Rect().also { closeNode.getBoundsInScreen(it) }
+            if (!preferGesture && clickNodeOrParent(closeNode)) return true
+            val tapBounds = clickableParentBounds(closeNode)?.takeIf {
+                it.width() <= screenW * 0.28f && it.height() <= screenH * 0.14f
+            } ?: closeRect
+            if (!tapBounds.isEmpty) {
+                return FloatingTriggerService.withAfkTouchPassThrough {
+                    tapScreenPoint(tapBounds.exactCenterX(), tapBounds.exactCenterY())
+                }
+            }
         }
         return false
+    }
+
+    /** Loop-patrol OCR fallback for tapping a verified draw-result modal 「我知道了」 button. */
+    fun tapDrawResultDialogAckAt(bounds: NormalizedRect): Boolean {
+        if (!isDouyinInForeground() || !bounds.isValid()) return false
+        return FloatingTriggerService.withAfkTouchPassThrough {
+            tapNormalizedPoint(bounds.centerX, bounds.centerY)
+        }
     }
 
     fun isSuperGiftSheetOpenByNode(): Boolean {
@@ -1179,12 +1287,13 @@ class GiftAccessibilityService : AccessibilityService() {
 
     private fun findFirstNode(
         root: AccessibilityNodeInfo,
+        maxVisits: Int = 1000,
         predicate: (AccessibilityNodeInfo) -> Boolean,
     ): AccessibilityNodeInfo? {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
-        while (queue.isNotEmpty() && visited < 500) {
+        while (queue.isNotEmpty() && visited < maxVisits) {
             val node = queue.removeFirst()
             visited += 1
             if (predicate(node)) return node

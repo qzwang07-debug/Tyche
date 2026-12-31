@@ -16,11 +16,13 @@ import com.example.giftbag.capture.AccessibilityQuickCaptureRunner
 import com.example.giftbag.capture.FloatingTriggerService
 import com.example.giftbag.capture.MonitorSessionBus
 import com.example.giftbag.capture.MonitorSessionState
+import com.example.giftbag.data.AppSettings
 import com.example.giftbag.data.EventSource
 import com.example.giftbag.data.EventStatus
 import com.example.giftbag.data.GiftBagRepository
 import com.example.giftbag.data.NormalizedRect
 import com.example.giftbag.data.RoomNameMatcher
+import com.example.giftbag.data.RoomWithEvent
 import com.example.giftbag.launcher.DouyinLauncher
 import com.example.giftbag.launcher.LaunchResult
 import com.example.giftbag.ocr.CandidateScorer
@@ -64,11 +66,35 @@ object LoopPatrolCoordinator {
     private const val ONE_KEY_COMMENT_NODE_RETRY_MS = 2_500L
     private const val ONE_KEY_COMMENT_OCR_RETRY_MS = 4_000L
     private const val HEADER_CHECK_INTERVAL_MS = 500L
+    private const val DRAW_DIALOG_TAP_THROTTLE_MS = 1_200L
+    private const val POST_DRAW_DIALOG_SWEEP_WINDOW_MS = 10_000L
+    private const val POST_DRAW_IDLE_OCR_DELAY_MS = 2_500L
+    private const val POST_DRAW_IDLE_OCR_INTERVAL_MS = 2_000L
+    private const val POST_DRAW_IDLE_MAX_OCR_SHOTS = 4
 
     private val lock = Any()
     private val engine = LoopPatrolEngine()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val observerRunning = AtomicBoolean(false)
+    private val postDrawSweepRunning = AtomicBoolean(false)
+    private val postDrawSweepExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "TychePostDrawSweepThread").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
+    private val postDrawSweepShotExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "TychePostDrawShotThread").apply { isDaemon = true }
+    }
+    private val dismissedPostDrawEventIds = LinkedHashSet<Long>()
+    private val postDrawIdleOcrCountByEvent = mutableMapOf<Long, Int>()
+    private val postDrawIdleNodeAttemptByEvent = mutableMapOf<Long, Int>()
+
+    @Volatile
+    private var lastPostDrawIdleOcrElapsedMs: Long = 0L
+
+    @Volatile
+    private var lastPostDrawIdleA11yElapsedMs: Long = 0L
 
     private val _state = MutableStateFlow(PatrolUiState())
     val state: StateFlow<PatrolUiState> = _state.asStateFlow()
@@ -262,8 +288,27 @@ object LoopPatrolCoordinator {
         }
         if (snapshot.phase in OBSERVING_PHASES) {
             ensureObservationLoop(appContext)
+        } else {
+            maybeRunIdlePostDrawDialogSweep(
+                rooms = rooms,
+                settings = settings,
+                snapshot = snapshot,
+                nowElapsed = nowElapsed,
+                nowWall = nowWall,
+                isScreenUnlocked = isScreenUnlocked,
+            )
         }
         return snapshot
+    }
+
+    fun hasPendingPostDrawDialogSweep(
+        rooms: List<RoomWithEvent>,
+        settings: AppSettings,
+        nowElapsed: Long,
+        nowWall: Long,
+    ): Boolean {
+        if (!settings.loopPatrolEnabled || settings.allPaused) return false
+        return findRecentlyDrawnEvent(rooms, nowElapsed, nowWall) != null
     }
 
     private fun executeCommands(appContext: Context, commands: List<PatrolCommand>) {
@@ -272,10 +317,11 @@ object LoopPatrolCoordinator {
                 is PatrolCommand.JumpToRoom -> {
                     synchronized(lock) { resetCaptureTrackingLocked() }
                     Log.i(TAG, "JumpToRoom room=${cmd.room.name} round=${cmd.round}")
-                    // Safely dismiss any leftover sheet from the previous room by node ONLY (never BACK)
-                    // so a residual sheet cannot linger over or get misread in the next room.
+                    // Safely dismiss any leftover sheet or draw-result dialog from the previous room
+                    // by node ONLY (never BACK) so nothing lingers into the next room.
                     runCatching {
                         GiftAccessibilityService.instance?.let { service ->
+                            if (service.isDrawResultDialogOpenByNode()) service.tapDrawResultDialogAckByNode()
                             if (service.isSuperGiftSheetOpenByNode()) service.closeSuperGiftSheetByNode()
                         }
                     }
@@ -415,6 +461,7 @@ object LoopPatrolCoordinator {
         var outerA11yTapAttemptsInSession = 0
         var sheetCaptureFirstSeenElapsedMs = 0L
         var falseSheetAbortAttempts = 0
+        var drawDialogNodeAttempts = 0
 
         while (true) {
             val nowElapsed = SystemClock.elapsedRealtime()
@@ -446,6 +493,7 @@ object LoopPatrolCoordinator {
                 confirmedHeaderInSession = false
                 outerA11yTapAttemptsInSession = 0
                 falseSheetAbortAttempts = 0
+                drawDialogNodeAttempts = 0
                 sheetCaptureFirstSeenElapsedMs = if (phase == PatrolPhase.CAPTURING_SHEET) nowElapsed else 0L
             }
 
@@ -477,6 +525,19 @@ object LoopPatrolCoordinator {
 
             if (!accessibility.isDouyinInForeground()) {
                 Thread.sleep(WATCH_POLL_INTERVAL_MS)
+                continue
+            }
+
+            // 0ms fast A11y check BEFORE foreground header gate: a draw-result modal (未中奖/好运在路上)
+            // can overlay the room header and block badge/sheet interaction; close it immediately.
+            // If node-level tap fails (e.g. Lynx/custom view), fall through to OCR instead of spinning forever.
+            val nodeDrawCheck = handleDrawResultDialogByNodeIfPresent(
+                accessibility = accessibility,
+                phase = phase,
+                priorAttempts = drawDialogNodeAttempts,
+            )
+            drawDialogNodeAttempts = nodeDrawCheck.nextAttempts
+            if (nodeDrawCheck.shouldContinueLoop) {
                 continue
             }
 
@@ -573,12 +634,6 @@ object LoopPatrolCoordinator {
                 continue
             }
 
-            // 0ms fast A11y check: draw-result modal (未中奖/好运在路上) must be closed BEFORE
-            // any badge/sheet logic — it has full-screen scrim & "超级福袋助手" hint that masquerade as sheet.
-            if (handleDrawResultDialogIfPresent(accessibility, phase)) {
-                continue
-            }
-
             // 0ms fast A11y transitions before sleeping for screenshot rate limits
             if (phase == PatrolPhase.BADGE_DETECTED &&
                 accessibility.isSuperGiftSheetOpenByNode()
@@ -648,7 +703,7 @@ object LoopPatrolCoordinator {
                     val shot = accessibility.captureScreenBlocking(shotExecutor)
                     if (shot is AccessibilityShotResult.Success) {
                         try {
-                            inspectWatchingFrame(appContext, shot.bitmap, ocrEngine, activeRoomId)
+                            inspectWatchingFrame(appContext, accessibility, shot.bitmap, ocrEngine, activeRoomId)
                         } finally {
                             if (!shot.bitmap.isRecycled) shot.bitmap.recycle()
                         }
@@ -677,6 +732,9 @@ object LoopPatrolCoordinator {
                                 )
                             } finally {
                                 sheetBmp.recycle()
+                            }
+                            if (tryDismissDrawResultDialogByOcr(accessibility, shot.bitmap, ocrEngine, sheetBoxes)) {
+                                continue
                             }
                             if (DouyinVisualLocator.isSuperGiftSheetVisible(sheetBoxes)) {
                                 transitionToSheetCapture(appContext, activeRoomId)
@@ -840,21 +898,231 @@ object LoopPatrolCoordinator {
         }
     }
 
-    private fun handleDrawResultDialogIfPresent(
+    private data class DrawDialogNodeCheck(
+        val shouldContinueLoop: Boolean,
+        val nextAttempts: Int,
+    )
+
+    private fun handleDrawResultDialogByNodeIfPresent(
         accessibility: GiftAccessibilityService,
         phase: PatrolPhase,
-    ): Boolean {
-        if (phase !in OBSERVING_PHASES) return false
-        val presentByNode = runCatching { accessibility.isDrawResultDialogOpenByNode() }.getOrDefault(false)
-        if (!presentByNode) return false
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastDrawResultDialogTapElapsedMs >= 1_200L) {
-            lastDrawResultDialogTapElapsedMs = now
-            val closed = runCatching { accessibility.tapDrawResultDialogAckByNode() }.getOrDefault(false)
-            Log.i(TAG, "Draw-result dialog open; tapped ack by node=$closed")
+        priorAttempts: Int,
+    ): DrawDialogNodeCheck {
+        if (phase !in OBSERVING_PHASES) {
+            return DrawDialogNodeCheck(shouldContinueLoop = false, nextAttempts = 0)
         }
-        Thread.sleep(650L)
-        return true
+        val presentByNode = runCatching { accessibility.isDrawResultDialogOpenByNode() }.getOrDefault(false)
+        if (!presentByNode) {
+            return DrawDialogNodeCheck(shouldContinueLoop = false, nextAttempts = 0)
+        }
+        // After 2 unsuccessful node attempts (e.g. Lynx modal without clickable button nodes),
+        // fall through to OCR screenshot so exact "我知道了" bounds can be tapped cleanly.
+        if (priorAttempts >= 2) {
+            return DrawDialogNodeCheck(shouldContinueLoop = false, nextAttempts = priorAttempts)
+        }
+        val now = SystemClock.elapsedRealtime()
+        var nextAttempts = priorAttempts
+        if (now - lastDrawResultDialogTapElapsedMs >= DRAW_DIALOG_TAP_THROTTLE_MS) {
+            lastDrawResultDialogTapElapsedMs = now
+            val preferGesture = priorAttempts >= 1
+            val closed = runCatching {
+                accessibility.tapDrawResultDialogAckByNode(preferGesture = preferGesture)
+            }.getOrDefault(false)
+            nextAttempts = priorAttempts + 1
+            Log.i(
+                TAG,
+                "Draw-result dialog open; tapped ack by node=$closed preferGesture=$preferGesture attempt=$nextAttempts",
+            )
+            if (!closed) {
+                return DrawDialogNodeCheck(shouldContinueLoop = false, nextAttempts = nextAttempts)
+            }
+        }
+        Thread.sleep(550L)
+        return DrawDialogNodeCheck(shouldContinueLoop = true, nextAttempts = nextAttempts)
+    }
+
+    private enum class DrawDialogOcrOutcome {
+        NOT_FOUND,
+        PRESENT_THROTTLED,
+        TAPPED,
+        PRESENT_TAP_FAILED,
+    }
+
+    private fun tryDismissDrawResultDialogByOcr(
+        accessibility: GiftAccessibilityService,
+        frame: Bitmap,
+        ocrEngine: OcrEngine,
+        initialBoxes: List<OcrTextBox>,
+    ): Boolean = dismissDrawResultDialogByOcr(accessibility, frame, ocrEngine, initialBoxes) != DrawDialogOcrOutcome.NOT_FOUND
+
+    private fun dismissDrawResultDialogByOcr(
+        accessibility: GiftAccessibilityService,
+        frame: Bitmap,
+        ocrEngine: OcrEngine,
+        initialBoxes: List<OcrTextBox>,
+    ): DrawDialogOcrOutcome {
+        if (DouyinVisualLocator.isWinningClaimDialogBoxes(initialBoxes)) return DrawDialogOcrOutcome.NOT_FOUND
+        var combined = initialBoxes
+        if (!DouyinVisualLocator.isDrawResultDialogBoxes(combined)) {
+            val worthFullConfirm = DouyinVisualLocator.hasCenteredDrawAckButton(combined) ||
+                DouyinVisualLocator.hasDrawResultDialogHeaderHint(combined)
+            if (!worthFullConfirm) return DrawDialogOcrOutcome.NOT_FOUND
+            val (dialogBmp, dialogRect) = FramePreprocessor.cropDrawResultDialogStrip(frame)
+            val dialogBoxes = try {
+                DouyinVisualLocator.filterOutExcludedRect(
+                    ocrEngine.recognize(dialogBmp, dialogRect),
+                    capsuleExcludedRect,
+                )
+            } finally {
+                dialogBmp.recycle()
+            }
+            combined = combined + dialogBoxes
+            if (DouyinVisualLocator.isWinningClaimDialogBoxes(combined)) return DrawDialogOcrOutcome.NOT_FOUND
+            if (!DouyinVisualLocator.isDrawResultDialogBoxes(combined)) return DrawDialogOcrOutcome.NOT_FOUND
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastDrawResultDialogTapElapsedMs < DRAW_DIALOG_TAP_THROTTLE_MS) {
+            return DrawDialogOcrOutcome.PRESENT_THROTTLED
+        }
+        lastDrawResultDialogTapElapsedMs = now
+        val ackRect = DouyinVisualLocator.findDrawResultDialogAckRect(combined)
+        val tapped = if (ackRect != null) {
+            runCatching { accessibility.tapDrawResultDialogAckAt(ackRect) }.getOrDefault(false)
+        } else {
+            runCatching { accessibility.tapDrawResultDialogAckByNode(preferGesture = true) }.getOrDefault(false)
+        }
+        Log.i(TAG, "Draw-result dialog detected by OCR; tapped ack=$tapped rect=$ackRect")
+        return if (tapped) DrawDialogOcrOutcome.TAPPED else DrawDialogOcrOutcome.PRESENT_TAP_FAILED
+    }
+
+    private fun findRecentlyDrawnEvent(
+        rooms: List<RoomWithEvent>,
+        nowElapsed: Long,
+        nowWall: Long,
+    ): Pair<Long, Long>? {
+        val activeEventIds = rooms.mapNotNull { it.event?.id }.toSet()
+        synchronized(lock) {
+            dismissedPostDrawEventIds.retainAll(activeEventIds)
+            postDrawIdleOcrCountByEvent.keys.retainAll(activeEventIds)
+            postDrawIdleNodeAttemptByEvent.keys.retainAll(activeEventIds)
+        }
+        var best: Pair<Long, Long>? = null
+        for (entry in rooms) {
+            if (!entry.room.enabled || entry.room.linkExpired) continue
+            val ev = entry.event ?: continue
+            val isDrawCandidate = ev.status == EventStatus.SCHEDULED ||
+                ev.status == EventStatus.RELAY_PENDING ||
+                ev.status == EventStatus.TRIGGERED ||
+                ev.status == EventStatus.EXPIRED
+            if (!isDrawCandidate) continue
+            val remMs = ev.remainingMillisAt(nowElapsed, nowWall)
+            if (remMs > 0L || remMs < -POST_DRAW_DIALOG_SWEEP_WINDOW_MS) continue
+            val alreadyDismissed = synchronized(lock) { ev.id in dismissedPostDrawEventIds }
+            if (alreadyDismissed) continue
+            val sinceDrawMs = -remMs
+            if (best == null || sinceDrawMs < best.second) {
+                best = ev.id to sinceDrawMs
+            }
+        }
+        return best
+    }
+
+    private fun maybeRunIdlePostDrawDialogSweep(
+        rooms: List<RoomWithEvent>,
+        settings: AppSettings,
+        snapshot: PatrolUiState,
+        nowElapsed: Long,
+        nowWall: Long,
+        isScreenUnlocked: Boolean,
+    ) {
+        if (!settings.loopPatrolEnabled || settings.allPaused || snapshot.phase == PatrolPhase.PAUSED) return
+        if (snapshot.phase in OBSERVING_PHASES) return
+        if (!isScreenUnlocked || FloatingTriggerService.isAfkActive) return
+        if (AccessibilityQuickCaptureRunner.isRunning() || MonitorSessionBus.state.value !is MonitorSessionState.Idle) {
+            return
+        }
+        val recent = findRecentlyDrawnEvent(rooms, nowElapsed, nowWall) ?: return
+        val (eventId, sinceDrawMs) = recent
+        val ocrAttempts = synchronized(lock) { postDrawIdleOcrCountByEvent[eventId] ?: 0 }
+        val dueA11y = nowElapsed - lastPostDrawIdleA11yElapsedMs >= 700L
+        val dueOcr = sinceDrawMs >= POST_DRAW_IDLE_OCR_DELAY_MS &&
+            ocrAttempts < POST_DRAW_IDLE_MAX_OCR_SHOTS &&
+            nowElapsed - lastPostDrawIdleOcrElapsedMs >= POST_DRAW_IDLE_OCR_INTERVAL_MS
+        if (!dueA11y && !dueOcr) return
+        if (!postDrawSweepRunning.compareAndSet(false, true)) return
+
+        postDrawSweepExecutor.execute {
+            try {
+                if (_state.value.phase in OBSERVING_PHASES || FloatingTriggerService.isAfkActive) return@execute
+                if (AccessibilityQuickCaptureRunner.isRunning() ||
+                    MonitorSessionBus.state.value !is MonitorSessionState.Idle
+                ) {
+                    return@execute
+                }
+                val accessibility = GiftAccessibilityService.instance ?: return@execute
+                if (!accessibility.isDouyinInForeground()) return@execute
+
+                lastPostDrawIdleA11yElapsedMs = SystemClock.elapsedRealtime()
+                if (runCatching { accessibility.isDrawResultDialogOpenByNode() }.getOrDefault(false)) {
+                    val priorNodeAttempts = synchronized(lock) { postDrawIdleNodeAttemptByEvent[eventId] ?: 0 }
+                    val nowTap = SystemClock.elapsedRealtime()
+                    if (nowTap - lastDrawResultDialogTapElapsedMs >= DRAW_DIALOG_TAP_THROTTLE_MS) {
+                        lastDrawResultDialogTapElapsedMs = nowTap
+                        val tapped = runCatching {
+                            accessibility.tapDrawResultDialogAckByNode(preferGesture = priorNodeAttempts >= 1)
+                        }.getOrDefault(false)
+                        synchronized(lock) { postDrawIdleNodeAttemptByEvent[eventId] = priorNodeAttempts + 1 }
+                        Log.i(TAG, "Post-draw idle sweep closed dialog by node=$tapped eventId=$eventId")
+                        if (tapped) {
+                            Thread.sleep(500L)
+                            if (!runCatching { accessibility.isDrawResultDialogOpenByNode() }.getOrDefault(false)) {
+                                synchronized(lock) { dismissedPostDrawEventIds += eventId }
+                                return@execute
+                            }
+                        }
+                    }
+                }
+
+                val nowOcr = SystemClock.elapsedRealtime()
+                val curOcrCount = synchronized(lock) { postDrawIdleOcrCountByEvent[eventId] ?: 0 }
+                if (sinceDrawMs >= POST_DRAW_IDLE_OCR_DELAY_MS &&
+                    curOcrCount < POST_DRAW_IDLE_MAX_OCR_SHOTS &&
+                    nowOcr - lastPostDrawIdleOcrElapsedMs >= POST_DRAW_IDLE_OCR_INTERVAL_MS &&
+                    _state.value.phase !in OBSERVING_PHASES &&
+                    !FloatingTriggerService.isAfkActive
+                ) {
+                    lastPostDrawIdleOcrElapsedMs = nowOcr
+                    synchronized(lock) { postDrawIdleOcrCountByEvent[eventId] = curOcrCount + 1 }
+                    val shot = accessibility.captureScreenBlocking(postDrawSweepShotExecutor)
+                    if (shot is AccessibilityShotResult.Success) {
+                        try {
+                            val ocrEngine = MlKitChineseOcrEngine.shared()
+                            val (dialogBmp, dialogRect) = FramePreprocessor.cropDrawResultDialogStrip(shot.bitmap)
+                            val dialogBoxes = try {
+                                DouyinVisualLocator.filterOutExcludedRect(
+                                    ocrEngine.recognize(dialogBmp, dialogRect),
+                                    capsuleExcludedRect,
+                                )
+                            } finally {
+                                dialogBmp.recycle()
+                            }
+                            if (dismissDrawResultDialogByOcr(accessibility, shot.bitmap, ocrEngine, dialogBoxes) ==
+                                DrawDialogOcrOutcome.TAPPED
+                            ) {
+                                synchronized(lock) { dismissedPostDrawEventIds += eventId }
+                            }
+                        } finally {
+                            if (!shot.bitmap.isRecycled) shot.bitmap.recycle()
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Post-draw idle dialog sweep error", t)
+            } finally {
+                postDrawSweepRunning.set(false)
+            }
+        }
     }
 
     private fun probeWatchingBadgeByA11y(
@@ -915,6 +1183,7 @@ object LoopPatrolCoordinator {
 
     private fun inspectWatchingFrame(
         appContext: Context,
+        accessibility: GiftAccessibilityService,
         frame: Bitmap,
         ocrEngine: OcrEngine,
         activeRoomId: Long,
@@ -935,6 +1204,21 @@ object LoopPatrolCoordinator {
             return
         }
 
+        if (DouyinVisualLocator.hasDrawResultDialogHeaderHint(badgeBoxes)) {
+            val (sheetBmp, sheetRect) = FramePreprocessor.cropSuperGiftSheetStrip(frame)
+            val sheetBoxes = try {
+                DouyinVisualLocator.filterOutExcludedRect(
+                    ocrEngine.recognize(sheetBmp, sheetRect),
+                    excluded,
+                )
+            } finally {
+                sheetBmp.recycle()
+            }
+            if (tryDismissDrawResultDialogByOcr(accessibility, frame, ocrEngine, badgeBoxes + sheetBoxes)) {
+                return
+            }
+        }
+
         if (DouyinVisualLocator.isOuterBadgeAlreadyParticipatedOcr(badgeBoxes)) {
             val nowElapsed = SystemClock.elapsedRealtime()
             val snapshot: PatrolUiState
@@ -953,6 +1237,20 @@ object LoopPatrolCoordinator {
             FramePreprocessor.computeBadgeColorHint(frame, rect)
         }
         if (outerDetected) {
+            // Guard against tapping a dimmed outer badge behind an open draw-result modal (e.g. 未中奖弹窗):
+            // verify the center sheet strip once and close the modal first if present.
+            val (guardSheetBmp, guardSheetRect) = FramePreprocessor.cropSuperGiftSheetStrip(frame)
+            val guardSheetBoxes = try {
+                DouyinVisualLocator.filterOutExcludedRect(
+                    ocrEngine.recognize(guardSheetBmp, guardSheetRect),
+                    excluded,
+                )
+            } finally {
+                guardSheetBmp.recycle()
+            }
+            if (tryDismissDrawResultDialogByOcr(accessibility, frame, ocrEngine, badgeBoxes + guardSheetBoxes)) {
+                return
+            }
             val nowElapsed = SystemClock.elapsedRealtime()
             val commands: List<PatrolCommand>
             val snapshot: PatrolUiState
@@ -963,18 +1261,17 @@ object LoopPatrolCoordinator {
             _state.value = snapshot
             executeCommands(appContext, commands)
             FloatingTriggerService.notifyPatrolStateChanged(appContext)
-            val service = GiftAccessibilityService.instance
             lastOuterBadgeOcrSeenElapsedMs = nowElapsed
             val tapPoint = DouyinVisualLocator.findOuterBadgeIconTapPoint(
                 boxes = badgeBoxes,
                 badgeColorHintProvider = { rect -> FramePreprocessor.computeBadgeColorHint(frame, rect) },
                 pinkHintProvider = { rect -> FramePreprocessor.computeOuterBadgePinkPurpleHint(frame, rect) },
             )
-            if (service != null && tapPoint != null) {
+            if (tapPoint != null) {
                 lastOuterIconTapPoint = tapPoint
                 lastOuterIconTapElapsedMs = nowElapsed
                 FloatingTriggerService.withAfkTouchPassThrough {
-                    service.tapNormalizedPoint(tapPoint.first, tapPoint.second)
+                    accessibility.tapNormalizedPoint(tapPoint.first, tapPoint.second)
                 }
             }
             return
@@ -988,6 +1285,9 @@ object LoopPatrolCoordinator {
             )
         } finally {
             sheetBmp.recycle()
+        }
+        if (tryDismissDrawResultDialogByOcr(accessibility, frame, ocrEngine, badgeBoxes + sheetBoxes)) {
+            return
         }
         if (DouyinVisualLocator.isSuperGiftSheetVisible(sheetBoxes)) {
             transitionToSheetCapture(appContext, activeRoomId)
@@ -1016,8 +1316,7 @@ object LoopPatrolCoordinator {
             } finally {
                 sheetBmp.recycle()
             }
-            if (DouyinVisualLocator.isDrawResultDialogBoxes(sheetBoxes)) {
-                runCatching { accessibility.tapDrawResultDialogAckByNode() }
+            if (tryDismissDrawResultDialogByOcr(accessibility, frame, ocrEngine, sheetBoxes)) {
                 return
             }
             if (DouyinVisualLocator.isSuperGiftSheetVisible(sheetBoxes)) {
@@ -1318,8 +1617,7 @@ object LoopPatrolCoordinator {
         } finally {
             fullSheetBmp.recycle()
         }
-        if (DouyinVisualLocator.isDrawResultDialogBoxes(sheetBoxes)) {
-            runCatching { accessibility.tapDrawResultDialogAckByNode() }
+        if (tryDismissDrawResultDialogByOcr(accessibility, frame, ocrEngine, sheetBoxes)) {
             return
         }
         val buttonRect = DouyinVisualLocator.findOneKeyCommentButtonRect(sheetBoxes) ?: return

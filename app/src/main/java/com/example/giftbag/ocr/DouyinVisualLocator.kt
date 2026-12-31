@@ -36,6 +36,14 @@ object DouyinVisualLocator {
     )
     private val prizeCountOnlyRegex = Regex("""^共\s*\d+\s*份$""")
     private val prizePriceLineRegex = Regex("""^[¥￥$]\s*\d.*""")
+    private val drawResultWinnerRegex = Regex("""等\s*\d+\s*人抽中""")
+    private val drawResultModalContextKeywords = listOf(
+        "未中奖", "好运在路上", "好运", "祝你一句祝福", "祝福",
+        "超级福袋助手", "查看全部名单", "通知消息", "很遗憾", "抽中", "开奖",
+    )
+    private val winningClaimCtaKeywords = listOf(
+        "立即领取", "去领取", "去填写地址", "填写收货地址", "填写地址", "查看奖品",
+    )
 
     fun extractRoomName(boxes: List<OcrTextBox>): String? {
         val candidates = boxes.filter { box ->
@@ -154,29 +162,119 @@ object DouyinVisualLocator {
         }
     }
 
-    /** Matches draw-result modal text (e.g. 「未中奖，好运在路上」「祝你一句祝福」「超级福袋助手」). */
+    /** Matches physical-prize win claim CTAs so winning dialogs are never auto-clicked or navigated away. */
+    fun isWinningClaimDialogText(raw: String?): Boolean {
+        val compact = raw?.replace("\uFEFF", "")?.replace(Regex("""\s+"""), "")?.trim().orEmpty()
+        if (compact.length !in 2..20) return false
+        if (compact.contains(':') || compact.contains('：')) return false
+        return winningClaimCtaKeywords.any { kw -> compact == kw || compact.contains(kw) }
+    }
+
+    fun isWinningClaimDialogBoxes(boxes: List<OcrTextBox>): Boolean {
+        if (boxes.isEmpty()) return false
+        return boxes.any { box ->
+            box.bounds.centerY in 0.45f..0.80f &&
+                box.bounds.centerX in 0.15f..0.85f &&
+                isWinningClaimDialogText(box.text)
+        }
+    }
+
+    /** Matches draw-result modal text (e.g. 「未中奖，好运在路上」「祝你一句祝福」「超级福袋助手」「等1人抽中」). */
     fun isDrawResultDialogText(raw: String?): Boolean {
         val compact = raw?.replace("\uFEFF", "")?.replace(Regex("""\s+"""), "")?.trim().orEmpty()
-        if (compact.isEmpty()) return false
+        if (compact.isEmpty() || compact.length > 48) return false
+        if (compact.contains(':') || compact.contains('：')) return false
         return compact.contains("好运在路上") ||
             compact.contains("祝你一句祝福") ||
             compact.contains("超级福袋助手") ||
-            compact.contains("查看全部名单")
+            compact.contains("查看全部名单") ||
+            compact.contains("未中奖，") ||
+            compact.contains("未中奖,") ||
+            compact.contains("很遗憾未中奖") ||
+            compact.contains("本轮未中奖") ||
+            compact.contains("差一点就中") ||
+            drawResultWinnerRegex.containsMatchIn(compact)
+    }
+
+    fun matchesDrawResultAckButtonLabel(raw: String?): Boolean {
+        val compact = raw?.replace("\uFEFF", "")?.replace(Regex("""\s+"""), "")?.trim().orEmpty()
+        if (compact.length !in 3..10) return false
+        if (compact.contains(':') || compact.contains('：')) return false
+        return compact == "我知道了" ||
+            compact == "开心收下" ||
+            compact == "开心收下我知道了" ||
+            compact.contains("我知道了")
+    }
+
+    fun hasCenteredDrawAckButton(boxes: List<OcrTextBox>): Boolean {
+        return boxes.any { box ->
+            box.bounds.centerY in 0.45f..0.75f &&
+                box.bounds.centerX in 0.20f..0.80f &&
+                matchesDrawResultAckButtonLabel(box.text)
+        }
+    }
+
+    fun hasDrawResultDialogHeaderHint(boxes: List<OcrTextBox>): Boolean {
+        return boxes.any { box ->
+            box.bounds.centerY in 0.18f..0.52f && run {
+                val compact = box.text.replace("\uFEFF", "").replace(Regex("""\s+"""), "").trim()
+                compact.length in 2..36 &&
+                    !compact.contains(':') && !compact.contains('：') &&
+                    (compact.contains("未中奖") ||
+                        compact.contains("好运在路上") ||
+                        compact.contains("祝你一句祝福") ||
+                        compact.contains("很遗憾") ||
+                        drawResultWinnerRegex.containsMatchIn(compact))
+            }
+        }
     }
 
     fun isDrawResultDialogBoxes(boxes: List<OcrTextBox>): Boolean {
         if (boxes.isEmpty()) return false
+        if (isWinningClaimDialogBoxes(boxes)) return false
         if (boxes.any { box ->
                 box.bounds.centerY in 0.20f..0.82f && isDrawResultDialogText(box.text)
             }
         ) {
             return true
         }
-        val hasAckButton = boxes.any { box ->
-            box.bounds.centerY in 0.45f..0.75f &&
-                box.text.replace(Regex("""\s+"""), "") == "我知道了"
+        if (!hasCenteredDrawAckButton(boxes)) return false
+        return boxes.any { box ->
+            box.bounds.centerY in 0.18f..0.76f && run {
+                val compact = box.text.replace("\uFEFF", "").replace(Regex("""\s+"""), "").trim()
+                !compact.contains(':') && !compact.contains('：') &&
+                    (drawResultModalContextKeywords.any { kw -> compact.contains(kw) } ||
+                        drawResultWinnerRegex.containsMatchIn(compact))
+            }
         }
-        return hasAckButton && boxes.any { box -> box.text.contains("未中奖") }
+    }
+
+    /**
+     * Locates the clickable acknowledgment button ("我知道了" / "开心收下") on a confirmed
+     * draw-result modal. If OCR confirmed the modal footer ("超级福袋助手" / "查看全部名单")
+     * but missed the bright pill text, anchors directly above the footer onto the pill center.
+     */
+    fun findDrawResultDialogAckRect(boxes: List<OcrTextBox>): NormalizedRect? {
+        if (!isDrawResultDialogBoxes(boxes)) return null
+        val directAck = boxes.filter { box ->
+            box.bounds.centerY in 0.45f..0.75f &&
+                box.bounds.centerX in 0.20f..0.80f &&
+                matchesDrawResultAckButtonLabel(box.text)
+        }.minByOrNull { kotlin.math.abs(it.bounds.centerX - 0.5f) }
+        if (directAck != null) return directAck.bounds.clamped()
+
+        val footerBox = boxes.firstOrNull { box ->
+            box.bounds.centerY in 0.58f..0.72f && run {
+                val compact = box.text.replace("\uFEFF", "").replace(Regex("""\s+"""), "").trim()
+                compact.contains("超级福袋助手") || compact.contains("查看全部名单")
+            }
+        }
+        if (footerBox != null) {
+            val cx = footerBox.bounds.centerX.coerceIn(0.42f, 0.58f)
+            val cy = (footerBox.bounds.top - 0.042f).coerceIn(0.52f, 0.62f)
+            return NormalizedRect(cx - 0.12f, cy - 0.02f, cx + 0.12f, cy + 0.02f).clamped()
+        }
+        return null
     }
 
     /**
